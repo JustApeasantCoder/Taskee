@@ -46,6 +46,7 @@ int main() {
         auto owner=taskee::hc::ToolTipService::GetToolTip(target).try_as<taskee::hc::ToolTip>();
         Check(owner&&owner==tooltip->tip,"History tooltip is registered to its stat before opening");
         auto item=taskee::hj::JsonObject::Parse(LR"({"color":"#A5B4FC","history":{"title":"CPU usage","current":"61%","top":"100%","bottom":"0%","ticks":["100%","75%","50%","25%","0%"],"latest":{"x":1000,"y":610},"thresholds":[{"y":800,"color":"#FBBF24","label":"Warning 80%"},{"y":950,"color":"#FB7185","label":"Critical 95%"}],"summary":"Low 17% · High 96%","points":[{"x":0,"y":170},{"x":400,"y":960},{"x":500,"y":null},{"x":1000,"y":610}]}})");
+        item.GetNamedObject(L"history").SetNamedValue(L"timeTicks",taskee::hj::JsonArray::Parse(LR"([{"x":0,"label":"−1h"},{"x":303,"label":"−5m"},{"x":581,"label":"−30s"},{"x":781,"label":"−5s"},{"x":1000,"label":"Now"}])"));
         tooltip->Update(item);tooltip->Render();
         Check(tooltip->content.Children().Size()==5,"Native graph contains only title, value, plot, time scale, and extrema");
         auto plot=tooltip->content.Children().GetAt(2).as<taskee::hc::Grid>();
@@ -60,17 +61,24 @@ int main() {
         }
         Check(labeled&&aligned&&plot.Height()==128&&plot.Children().GetAt(0).as<taskee::hc::TextBlock>().Margin().Right==8,"Native taller graph renders five grid lines with labels aligned close to the plot");
         auto time=tooltip->content.Children().GetAt(3).as<taskee::hc::Grid>().Children().GetAt(0).as<taskee::hc::Canvas>();
-        wchar_t const* minutes[]={L"−5m",L"−4m",L"−3m",L"−2m",L"−1m",L"Now"};
-        bool timeLabels=time.Children().Size()==6;
-        for(uint32_t i=0;i<6&&timeLabels;i++) timeLabels=time.Children().GetAt(i).as<taskee::hc::TextBlock>().Text()==minutes[i];
-        Check(timeLabels,"Native graph labels every minute from five minutes ago to now");
+        wchar_t const* ages[]={L"−1h",L"−5m",L"−30s",L"−5s",L"Now"};
+        bool timeLabels=time.Children().Size()==5;
+        for(uint32_t i=0;i<5&&timeLabels;i++) timeLabels=time.Children().GetAt(i).as<taskee::hc::TextBlock>().Text()==ages[i];
+        Check(timeLabels,"Native graph labels the full hour down to the latest five seconds");
+        double positions[]={4,76.114,142.278,189.878,242};bool timeAligned=true;
+        for(uint32_t i=0;i<5&&timeAligned;i++) {
+            auto mark=canvas.Children().GetAt(5+i).as<taskee::hx::Shapes::Line>();
+            timeAligned=std::abs(mark.X1()-positions[i])<.001&&mark.X2()==mark.X1();
+            if(i>0&&i<4) timeAligned=timeAligned&&std::abs(taskee::hc::Canvas::GetLeft(time.Children().GetAt(i).as<taskee::hc::TextBlock>())+20-mark.X1())<.001;
+        }
+        Check(timeAligned,"Native time labels and tick marks use the compressed sample coordinates");
         int markers=0;
         for(auto const& child:canvas.Children()) if(auto dot=child.try_as<taskee::hx::Shapes::Ellipse>();dot&&dot.Width()==7) {
             markers++;Check(std::abs(taskee::hc::Canvas::GetLeft(dot)-238.5)<.001,"Native latest marker follows the last sample without clipping the edge");
         }
         if(markers!=1) throw std::runtime_error("Expected one native latest marker");
-        auto warning=canvas.Children().GetAt(11).as<taskee::hx::Shapes::Line>();
-        auto critical=canvas.Children().GetAt(12).as<taskee::hx::Shapes::Line>();
+        auto warning=canvas.Children().GetAt(10).as<taskee::hx::Shapes::Line>();
+        auto critical=canvas.Children().GetAt(11).as<taskee::hx::Shapes::Line>();
         auto warningColor=warning.Stroke().as<taskee::hx::Media::SolidColorBrush>().Color();
         auto criticalColor=critical.Stroke().as<taskee::hx::Media::SolidColorBrush>().Color();
         Check(warning.Y1()==28&&critical.Y1()==10&&warning.StrokeDashArray().Size()==2&&critical.StrokeDashArray().Size()==2
@@ -94,10 +102,17 @@ int main() {
         bool emptyFallback=tooltip->content.Children().GetAt(2).as<taskee::hc::Grid>().Children().Size()==3;
         item.GetNamedObject(L"history").Remove(L"ticks");tooltip->Render();
         Check(emptyFallback&&tooltip->content.Children().GetAt(2).as<taskee::hc::Grid>().Children().Size()==3,"Older or empty snapshots retain endpoint labels when ticks are unavailable");
+        item.GetNamedObject(L"history").Remove(L"timeTicks");tooltip->Render();
+        auto legacyTime=tooltip->content.Children().GetAt(3).as<taskee::hc::Grid>().Children().GetAt(0).as<taskee::hc::Canvas>();
+        Check(legacyTime.Children().Size()==6&&legacyTime.Children().GetAt(0).as<taskee::hc::TextBlock>().Text()==L"−5m",
+            "Older snapshots keep their original linear five-minute time axis");
+        item.GetNamedObject(L"history").SetNamedValue(L"timeTicks",taskee::hj::JsonValue::CreateNullValue());tooltip->Render();
+        Check(tooltip->content.Children().GetAt(3).as<taskee::hc::Grid>().Children().GetAt(0).as<taskee::hc::Canvas>().Children().Size()==6,
+            "Null time ticks fall back to the original linear axis safely");
         item.SetNamedValue(L"history",taskee::hj::JsonValue::CreateNullValue());item.SetNamedValue(L"tooltip",taskee::hj::JsonValue::CreateStringValue(L"Legacy reading"));tooltip->Render();
         Check(tooltip->content.Children().Size()==1&&tooltip->content.Children().GetAt(0).as<taskee::hc::TextBlock>().Text()==L"Legacy reading","Explicit null history payloads fall back to the legacy tooltip safely");
         taskee::hc::ToolTipService::SetToolTip(target,nullptr);tooltip.reset();source.Close();DestroyWindow(window);manager.Close();
-        printf("13 native history checks passed.\n");return 0;
+        printf("16 native history checks passed.\n");return 0;
     } catch(winrt::hresult_error const& error) {
         fwprintf(stderr,L"Native history checks failed: 0x%08X %s\n",static_cast<unsigned>(error.code().value),error.message().c_str());return 1;
     } catch(std::exception const& error) {fprintf(stderr,"Native history checks failed: %s\n",error.what());return 1;}

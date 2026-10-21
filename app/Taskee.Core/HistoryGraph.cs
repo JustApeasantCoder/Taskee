@@ -4,20 +4,27 @@ namespace Taskee.Core;
 // A null Y breaks the line instead of connecting across missing readings.
 public sealed record GraphPoint(int X,int? Y);
 public sealed record GraphThreshold(int Y,string Color,string Label);
-public sealed record HistoryGraph(string Title,string Current,string Top,string Bottom,string Summary,List<GraphPoint> Points,List<string>? Ticks=null,GraphPoint? Latest=null,List<GraphThreshold>? Thresholds=null)
+public sealed record GraphTimeTick(int X,string Label);
+public sealed record HistoryGraph(string Title,string Current,string Top,string Bottom,string Summary,List<GraphPoint> Points,List<string>? Ticks=null,GraphPoint? Latest=null,List<GraphThreshold>? Thresholds=null,List<GraphTimeTick>? TimeTicks=null)
 {
-    public const int WindowSeconds=300;
+    public const int WindowSeconds=3600;
     public const int BucketCount=60;
     public const int MaxPoints=BucketCount*4;
     public const int AxisTickCount=5;
+
+    // A fixed logarithmic age scale gives the latest five seconds room to read.
+    // Its slope changes smoothly, without moving the axis as history fills up.
+    public static int TimeX(double ageSeconds)
+        =>(int)Math.Round(1000*(1-Math.Log(1+Math.Clamp(ageSeconds,0,WindowSeconds))/Math.Log(1+WindowSeconds)));
 
     public static HistoryGraph Create(Series series,double now,Measurement reading,StatConfig item,AppearanceConfig? appearance=null)
     {
         var samples=series.Window(now,WindowSeconds);
         var values=samples.Where(p=>p.Value.HasValue).Select(p=>p.Value!.Value).ToList();
+        List<GraphTimeTick> timeTicks=[new(TimeX(3600),"−1h"),new(TimeX(300),"−5m"),new(TimeX(30),"−30s"),new(TimeX(5),"−5s"),new(TimeX(0),"Now")];
         string title=item.Metric=="sensor"&&reading.Description.Length>0?reading.Description:Catalog.Name(item.Metric);
         string current=MetricEngine.Format(reading.Value,reading.Unit,item);
-        if(values.Count==0) {series.GraphScale.Reset();return new(title,current,"—","—","Waiting for readings",[]);}
+        if(values.Count==0) {series.GraphScale.Reset();return new(title,current,"—","—","Waiting for readings",[],TimeTicks:timeTicks);}
 
         double low=values.Min(),high=values.Max();
         bool percentage=reading.Unit=="%"&&low>=0&&high<=100;
@@ -31,23 +38,34 @@ public sealed record HistoryGraph(string Title,string Current,string Top,string 
         var scale=series.GraphScale.Update(display.Convert(rangeLow),display.Convert(rangeHigh),display,
             string.Join('|',reading.Unit,item.Unit,item.Precision,item.Alerts,item.Warning,item.Critical),now,percentage);
         var ticks=Enumerable.Range(0,scale.Count).Select(i=>MetricEngine.Format(display.Raw(scale.Top-i*scale.Step),reading.Unit,item)).ToList();
-        int X(double time)=>(int)Math.Round(Math.Clamp((time-(now-WindowSeconds))/WindowSeconds,0,1)*1000);
+        int X(double time)=>TimeX(now-time);
         int Y(double value)=>(int)Math.Round(Math.Clamp((display.Convert(value)-scale.Bottom)/(scale.Top-scale.Bottom),0,1)*1000);
-        var points=new List<GraphPoint>();
-        // Preserve extrema and endpoints in each five-second bucket. Keep gaps
-        // and the samples after the last gap, so a resumed sensor appears now.
-        foreach(var bucket in samples.GroupBy(p=>Math.Min(BucketCount-1,X(p.Time)*BucketCount/1000))) {
-            var group=bucket.ToList();
-            bool gap=group.Any(p=>!p.Value.HasValue);
-            if(gap) {
-                points.Add(new(X(group.First(p=>!p.Value.HasValue).Time),null));
-                group=group.Skip(group.FindLastIndex(p=>!p.Value.HasValue)+1).ToList();
-                if(group.Count==0) continue;
+        // Keep the first/last values and extrema even when gaps share a bucket.
+        // Insert a break whenever selected samples straddle missing readings.
+        List<GraphPoint> Downsample(int bucketCount) {
+            var result=new List<GraphPoint>();
+            foreach(var bucket in samples.GroupBy(p=>Math.Min(bucketCount-1,X(p.Time)*bucketCount/1000))) {
+                var group=bucket.ToList();
+                var live=Enumerable.Range(0,group.Count).Where(i=>group[i].Value.HasValue).ToList();
+                if(live.Count==0) {result.Add(new(X(group[0].Time),null));continue;}
+                var selected=new[] {live[0],live.MinBy(i=>group[i].Value),live.MaxBy(i=>group[i].Value),live[^1]};
+                int scanned=0;
+                foreach(int index in selected.Distinct().Order()) {
+                    for(int i=scanned;i<index;i++) if(!group[i].Value.HasValue) {
+                        result.Add(new(X(group[i].Time),null));break;
+                    }
+                    result.Add(new(X(group[index].Time),Y(group[index].Value!.Value)));
+                    scanned=index+1;
+                }
+                // The last selected value is the bucket's last live sample.
+                if(scanned<group.Count) result.Add(new(X(group[scanned].Time),null));
             }
-            var selected=gap?new[] {group.MinBy(p=>p.Value),group.MaxBy(p=>p.Value),group[^1]}:
-                new[] {group[0],group.MinBy(p=>p.Value),group.MaxBy(p=>p.Value),group[^1]};
-            foreach(var sample in selected.Distinct().OrderBy(p=>p.Time)) points.Add(new(X(sample.Time),Y(sample.Value!.Value)));
+            return result;
         }
+        var points=Downsample(BucketCount);
+        // Four live values plus up to five breaks per bucket. Only heavily
+        // interrupted histories need wider buckets to fit the native budget.
+        if(points.Count>MaxPoints) points=Downsample(MaxPoints/9);
         string summary="Low "+MetricEngine.Format(low,reading.Unit,item)+"   ·   High "+MetricEngine.Format(high,reading.Unit,item);
         var latest=reading.Value.HasValue&&points.Count>0&&points[^1].Y.HasValue?points[^1]:null;
         var thresholds=new List<GraphThreshold>();
@@ -61,7 +79,7 @@ public sealed record HistoryGraph(string Title,string Current,string Top,string 
             if(item.Warning!=item.Critical) Threshold(item.Warning,appearance.WarningColor,"Warning");
             Threshold(item.Critical,appearance.CriticalColor,"Critical");
         }
-        return new(title,current,ticks[0],ticks[^1],summary,points,ticks,latest,thresholds);
+        return new(title,current,ticks[0],ticks[^1],summary,points,ticks,latest,thresholds,timeTicks);
     }
 }
 

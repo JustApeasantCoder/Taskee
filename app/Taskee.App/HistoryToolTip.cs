@@ -52,13 +52,15 @@ internal sealed class HistoryView : StackPanel
             plot.Children.Add(label);
         }
         var canvas=new Canvas {Width=PlotWidth,Height=PlotHeight,ClipToBounds=true};Grid.SetColumn(canvas,1);plot.Children.Add(canvas);
+        IReadOnlyList<GraphTimeTick> timeTicks=graph.TimeTicks is {Count:>=2 and <=9}?graph.TimeTicks:
+            Enumerable.Range(0,6).Select(i=>new GraphTimeTick(i*200,i==5?"Now":"−"+(5-i)+"m")).ToList();
         int gridCount=hasTicks?ticks.Count:HistoryGraph.AxisTickCount;
         for(int i=0;i<gridCount;i++) {
             double y=PlotPadding+i*(PlotHeight-2*PlotPadding)/(gridCount-1);
             canvas.Children.Add(new Line {X1=PlotPadding,X2=PlotWidth-PlotPadding,Y1=y,Y2=y,Stroke=HistoryToolTip.Brush("#344151"),StrokeThickness=1});
         }
-        for(int i=0;i<=5;i++) {
-            double x=PlotPadding+i*(PlotWidth-2*PlotPadding)/5;
+        foreach(var tick in timeTicks) {
+            double x=PlotPadding+tick.X*(PlotWidth-2*PlotPadding)/1000;
             canvas.Children.Add(new Line {X1=x,X2=x,Y1=PlotHeight-PlotPadding,Y2=PlotHeight-1,Stroke=HistoryToolTip.Brush("#344151"),StrokeThickness=1});
         }
         foreach(var threshold in graph.Thresholds??[]) {
@@ -89,11 +91,11 @@ internal sealed class HistoryView : StackPanel
         Children.Add(plot);
         var time=new Grid {Margin=new Thickness(74,5,0,10)};
         var timeLabels=new Canvas {Width=PlotWidth,Height=16};time.Children.Add(timeLabels);
-        for(int i=0;i<=5;i++) {
-            var label=Label(i==5?"Now":"−"+(5-i)+"m",10);label.Width=40;
-            label.TextAlignment=i==0?TextAlignment.Left:i==5?TextAlignment.Right:TextAlignment.Center;
-            double x=PlotPadding+i*(PlotWidth-2*PlotPadding)/5;
-            Canvas.SetLeft(label,i==0?PlotPadding:i==5?PlotWidth-PlotPadding-40:x-20);timeLabels.Children.Add(label);
+        for(int i=0;i<timeTicks.Count;i++) {
+            var label=Label(timeTicks[i].Label,10);label.Width=40;
+            label.TextAlignment=i==0?TextAlignment.Left:i==timeTicks.Count-1?TextAlignment.Right:TextAlignment.Center;
+            double x=PlotPadding+timeTicks[i].X*(PlotWidth-2*PlotPadding)/1000;
+            Canvas.SetLeft(label,i==0?PlotPadding:i==timeTicks.Count-1?PlotWidth-PlotPadding-40:x-20);timeLabels.Children.Add(label);
         }
         Children.Add(time);
         Children.Add(Label(graph.Summary,11,"#DCE3ED"));

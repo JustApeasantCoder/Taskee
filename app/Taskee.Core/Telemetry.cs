@@ -123,7 +123,11 @@ public sealed class Series
         if(points.Count>0 && time<=points[^1].Time) return;
         points.Add((time,value));
         if(value.HasValue) peak=peak.HasValue?Math.Max(peak.Value,value.Value):value;
-        while(points.Count>2 && points[1].Time<time-600) points.RemoveAt(0);
+        // Keep one preceding sample for time-weighted card averages.
+        double start=time-HistoryGraph.WindowSeconds;
+        int expired=0;
+        while(expired+1<points.Count && points[expired+1].Time<start) expired++;
+        if(expired>0) points.RemoveRange(0,expired);
     }
     public double? Read(double now,double? current,string mode,int seconds)
     {

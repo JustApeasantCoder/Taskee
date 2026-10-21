@@ -2,6 +2,7 @@
 #include <chrono>
 #include <functional>
 #include <optional>
+#include <vector>
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
@@ -101,12 +102,26 @@ struct HistoryTooltip : std::enable_shared_from_this<HistoryTooltip> {
             auto bottom=Label(graph.GetNamedString(L"bottom",L"—"));bottom.VerticalAlignment(hx::VerticalAlignment::Bottom);bottom.HorizontalAlignment(hx::HorizontalAlignment::Right);bottom.Margin({0,0,8,0});plot.Children().Append(bottom);
         }
         hc::Canvas canvas;canvas.Width(width);canvas.Height(height);hc::Grid::SetColumn(canvas,1);plot.Children().Append(canvas);
+        // Coordinates and labels come from the same scale as the sample data.
+        // Older snapshots keep their original five-minute linear axis.
+        std::vector<std::pair<double,winrt::hstring>> timeTicks;
+        auto timeValue=graph.GetNamedValue(L"timeTicks",hj::JsonValue::CreateNullValue());
+        if(timeValue.ValueType()==hj::JsonValueType::Array) {
+            auto axisTicks=timeValue.GetArray();
+            if(axisTicks.Size()>=2&&axisTicks.Size()<=9) for(uint32_t i=0;i<axisTicks.Size();i++) {
+                auto tick=axisTicks.GetObjectAt(i);double x=tick.GetNamedNumber(L"x");
+                if(!std::isfinite(x)||x<0||x>1000||(!timeTicks.empty()&&x<=timeTicks.back().first)) {timeTicks.clear();break;}
+                timeTicks.emplace_back(x,tick.GetNamedString(L"label"));
+            }
+        }
+        if(timeTicks.empty()) for(int i=0;i<=5;i++)
+            timeTicks.emplace_back(i*200,i==5?L"Now":winrt::hstring(L"−"+std::to_wstring(5-i)+L"m"));
         uint32_t tickCount=count>=2&&count<=9?count:5;
         for(uint32_t i=0;i<tickCount;i++) {
             hx::Shapes::Line line;line.X1(padding);line.X2(width-padding);line.Y1(padding+i*(height-2*padding)/(tickCount-1));line.Y2(line.Y1());line.Stroke(Color(52,65,81));line.StrokeThickness(1);canvas.Children().Append(line);
         }
-        for(int i=0;i<=5;i++) {
-            hx::Shapes::Line line;line.X1(padding+i*(width-2*padding)/5);line.X2(line.X1());line.Y1(height-padding);line.Y2(height-1);line.Stroke(Color(52,65,81));line.StrokeThickness(1);canvas.Children().Append(line);
+        for(auto const& tick:timeTicks) {
+            hx::Shapes::Line line;line.X1(padding+tick.first*(width-2*padding)/1000);line.X2(line.X1());line.Y1(height-padding);line.Y2(height-1);line.Stroke(Color(52,65,81));line.StrokeThickness(1);canvas.Children().Append(line);
         }
         auto thresholdsValue=graph.GetNamedValue(L"thresholds",hj::JsonValue::CreateNullValue());
         if(thresholdsValue.ValueType()==hj::JsonValueType::Array) {
@@ -158,11 +173,11 @@ struct HistoryTooltip : std::enable_shared_from_this<HistoryTooltip> {
         }
         content.Children().Append(plot);
         hc::Grid time;time.Margin({74,5,0,10});hc::Canvas timeLabels;timeLabels.Width(width);timeLabels.Height(16);time.Children().Append(timeLabels);
-        for(int i=0;i<=5;i++) {
-            auto label=Label(i==5?L"Now":winrt::hstring(L"−"+std::to_wstring(5-i)+L"m"),10);label.Width(40);
-            label.TextAlignment(i==0?hx::TextAlignment::Left:i==5?hx::TextAlignment::Right:hx::TextAlignment::Center);
-            double x=padding+i*(width-2*padding)/5;
-            hc::Canvas::SetLeft(label,i==0?padding:i==5?width-padding-40:x-20);timeLabels.Children().Append(label);
+        for(size_t i=0;i<timeTicks.size();i++) {
+            auto label=Label(timeTicks[i].second,10);label.Width(40);
+            label.TextAlignment(i==0?hx::TextAlignment::Left:i==timeTicks.size()-1?hx::TextAlignment::Right:hx::TextAlignment::Center);
+            double x=padding+timeTicks[i].first*(width-2*padding)/1000;
+            hc::Canvas::SetLeft(label,i==0?padding:i==timeTicks.size()-1?width-padding-40:x-20);timeLabels.Children().Append(label);
         }
         content.Children().Append(time);
         auto summary=Label(graph.GetNamedString(L"summary",L""));summary.Foreground(Color(220,227,237));content.Children().Append(summary);

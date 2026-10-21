@@ -20,14 +20,15 @@ internal static class HistoryUiChecks
         Check(target(stat.Id).ToolTip==null,"Disabling graphs removes the preview tooltip");
 
         var series=new Series();
-        for(int i=0;i<=600;i++) {
-            double value=42+20*Math.Sin(i*.045)+5*Math.Sin(i*.2);
-            if(i is 175 or 410) value=96;
-            if(i==600) value=61;
-            series.Add(i*.5,i is >=260 and <=285?null:value);
+        for(int i=0;i<=7200;i++) {
+            double value=42+20*Math.Sin(i*.008)+5*Math.Sin(i*.05);
+            if(i>=7080) value+=4*Math.Sin(i*.8);
+            if(i is 1750 or 6810) value=96;
+            if(i==7200) value=61;
+            series.Add(i*.5,i is >=6860 and <=6885?null:value);
         }
         var reading=new Measurement(61,"%","Processor usage","Windows","Live");
-        var graph=HistoryGraph.Create(series,300,reading,stat);
+        var graph=HistoryGraph.Create(series,3600,reading,stat);
         var item=new RenderItem(stat.Id,"CPU","61%",stat.Color,"CPU usage\nProcessor usage\nWindows · Live\nCurrent reading",61,History:graph);
         var view=new HistoryView();view.Update(item);
         Check(view.Children.Count==5,"Hover card contains only the title, current value, graph, time scale, and extrema");
@@ -37,20 +38,24 @@ internal static class HistoryUiChecks
             "Five percentage labels align with evenly spaced horizontal grid lines");
         Check(plot.Height==128&&plot.Children.OfType<TextBlock>().All(t=>t.HorizontalAlignment==HorizontalAlignment.Right&&t.Margin.Right==8),"Taller plot has value labels aligned closely to the graph");
         var time=view.Children.OfType<Grid>().Last().Children.OfType<Canvas>().Single();
-        Check(time.Children.OfType<TextBlock>().Select(t=>t.Text).SequenceEqual(["−5m","−4m","−3m","−2m","−1m","Now"]),"Minute labels cover the complete five-minute time scale");
+        Check(time.Children.OfType<TextBlock>().Select(t=>t.Text).SequenceEqual(["−1h","−5m","−30s","−5s","Now"]),"Time labels run from the full hour down to the latest five seconds");
+        var timeMarks=plot.Children.OfType<Canvas>().Single().Children.OfType<System.Windows.Shapes.Line>().Where(l=>l.X1==l.X2).ToList();
+        Check(timeMarks.Select(l=>l.X1).Zip(new[] {4d,76.114,142.278,189.878,242}).All(p=>Math.Abs(p.First-p.Second)<.001)
+            &&Math.Abs(Canvas.GetLeft(time.Children.OfType<TextBlock>().ElementAt(2))+20-timeMarks[2].X1)<.001,
+            "Time labels and tick marks follow the same compressed coordinates as the plotted data");
         var marker=plot.Children.OfType<Canvas>().Single().Children.OfType<System.Windows.Shapes.Ellipse>().Single();
         Check(marker.Width==7&&Canvas.GetLeft(marker)>230,"Latest-reading marker appears at the live end of the line");
         Check(view.Children.OfType<Grid>().First().Children.OfType<Canvas>().Single().Children.OfType<System.Windows.Shapes.Polyline>().Count()==2,"Rendered graph has separate lines on each side of a missing-data gap");
         Capture(view,"history-usage.png",directory);
         stat.Alerts=true;stat.Warning=80;stat.Critical=95;
-        view.Update(item with {History=HistoryGraph.Create(series,300,reading,stat)});
+        view.Update(item with {History=HistoryGraph.Create(series,3600,reading,stat)});
         var alertLines=view.Children.OfType<Grid>().First().Children.OfType<Canvas>().Single().Children.OfType<System.Windows.Shapes.Line>().Where(l=>l.StrokeDashArray.Count>0).ToList();
         Check(alertLines.Count==2&&alertLines[0].Y1==28&&alertLines[1].Y1==10,"Dashed warning and critical lines match their scale positions");
         Capture(view,"history-alerts.png",directory);
-        series.Add(301,null);
-        view.Update(item with {History=HistoryGraph.Create(series,301,reading with {Value=null},stat)});
+        series.Add(3601,null);
+        view.Update(item with {History=HistoryGraph.Create(series,3601,reading with {Value=null},stat)});
         Check(!view.Children.OfType<Grid>().First().Children.OfType<Canvas>().Single().Children.OfType<System.Windows.Shapes.Ellipse>().Any(t=>t.Width==7),"Missing live readings clear the latest-reading marker");
-        view.Update(item with {History=HistoryGraph.Create(new Series(),300,new(null,"%","","","Unavailable"),stat)});
+        view.Update(item with {History=HistoryGraph.Create(new Series(),3600,new(null,"%","","","Unavailable"),stat)});
         Check(view.Children.OfType<TextBlock>().Any(t=>t.Text=="Waiting for readings"),"Empty graph shows its waiting state");Capture(view,"history-empty.png",directory);
         series.Clear();series.Add(300,1.2);
         var voltage=new StatConfig {Metric="sensor",Color="#67E8F9"};
@@ -59,6 +64,9 @@ internal static class HistoryUiChecks
         Check(view.Children.OfType<Grid>().First().Children.OfType<Canvas>().Single().Children.OfType<System.Windows.Shapes.Ellipse>().Count()==1,"Single-sample graph draws a visible dot");
         view.Update(item with {History=graph with {Ticks=[]}});
         Check(view.Children.OfType<Grid>().First().Children.OfType<Canvas>().Single().Children.OfType<System.Windows.Shapes.Line>().Count(l=>l.Y1==l.Y2)==5,"Incomplete legacy tick lists retain a valid graph grid");
+        view.Update(item with {History=graph with {TimeTicks=null}});
+        Check(view.Children.OfType<Grid>().Last().Children.OfType<Canvas>().Single().Children.OfType<TextBlock>().Select(t=>t.Text)
+            .SequenceEqual(["−5m","−4m","−3m","−2m","−1m","Now"]),"Snapshots without compressed time ticks keep their original linear labels");
         File.WriteAllText(Path.Combine(directory,"history-ui-checks.json"),JsonSerializer.Serialize(new {Passed=true,Checks=checks},new JsonSerializerOptions {WriteIndented=true}));
         Program.Log("History UI checks: "+checks.Count+" passed");
     }

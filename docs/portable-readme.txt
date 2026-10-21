@@ -1,4 +1,4 @@
-Taskee 0.1.2
+Taskee 0.1.3
 
 Run Taskee.exe. Keep the whole folder together in a writable location.
 Taskee reserves native taskbar space beside Windows Weather or the clock.
@@ -16,9 +16,11 @@ Unreadable or newer profiles are protected from replacement. Use Save recovery
 profile to preserve copies of the original files before saving current settings.
 Drag stat cards or use their arrows to reorder.
 Stacking a card puts it below the previous card, up to the selected row limit.
-Hover over a taskbar stat or preview value for five minutes of live history,
-with current and low/high values. Graphs use the selected units and leave gaps
-for unavailable readings. Rounded scales, minute marks, a latest-reading dot
+Hover over a taskbar stat or preview value for one hour of live history,
+with current and low/high values. Recent seconds have more space while older
+history gradually compresses. Time marks run from Now through 5s, 30s, 5m, and 1h.
+Graphs use the selected units and leave gaps for unavailable readings.
+Rounded scales, labeled time marks, a latest-reading dot
 and dashed warning/critical lines make the history easier to read.
 Toggle graphs in Appearance. History starts fresh
 when the app starts; resetting session peaks keeps the graph history.
