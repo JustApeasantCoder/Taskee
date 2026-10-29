@@ -17,8 +17,19 @@ internal sealed class TaskbarSession : IDisposable
         if(pid!=explorer) { stop?.Set();stop?.Dispose();stop=null;CloseBridge();session=null;explorer=pid;retry=0; }
         if(session!=null) {
             try {
-                ConfigStore.AtomicWrite(Path.Combine(session,"panel.json"),JsonSerializer.Serialize(panel,SensorService.WireJson));
-                Status=ReadStatus(panel);
+                string directory=session;
+                uint ownerExplorer=explorer;
+                // Serialize configuration on its owning dispatcher. Perform
+                // disk publication and native-status reads on a worker.
+                string json=JsonSerializer.Serialize(panel,SensorService.WireJson);
+                Status=await Task.Run(()=> {
+                    long started=Environment.TickCount64;
+                    ConfigStore.AtomicWrite(Path.Combine(directory,"panel.json"),json);
+                    string status=ReadStatus(panel,directory,ownerExplorer);
+                    long elapsed=Environment.TickCount64-started;
+                    if(elapsed>=250) Program.Log($"Taskbar IO slow: {elapsed} ms session={directory}");
+                    return status;
+                });
             } catch(Exception ex) { Status="Taskbar connection: "+ex.Message; }
             return;
         }
@@ -45,14 +56,14 @@ internal sealed class TaskbarSession : IDisposable
         } catch(Exception ex) { Program.Log(ex.ToString());Status=ex.Message;retry=Environment.TickCount64+30000; }
         finally { attaching=false; }
     }
-    private string ReadStatus(PanelSnapshot panel)
+    private static string ReadStatus(PanelSnapshot panel,string directory,uint explorerPid)
     {
         if(!panel.Enabled) return "Taskbar display is off";
         var screens=System.Windows.Forms.Screen.AllScreens.OrderByDescending(s=>s.Primary).ThenBy(s=>s.Bounds.Left).ThenBy(s=>s.Bounds.Top).ToList();
         var windows=new Dictionary<string,IntPtr>();
         EnumWindows((window,_)=> {
             GetWindowThreadProcessId(window,out uint pid);var name=new StringBuilder(64);GetClassName(window,name,name.Capacity);
-            if(pid==explorer && name.ToString() is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") windows[System.Windows.Forms.Screen.FromHandle(window).DeviceName]=window;
+            if(pid==explorerPid && name.ToString() is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") windows[System.Windows.Forms.Screen.FromHandle(window).DeviceName]=window;
             return true;
         },IntPtr.Zero);
         var statuses=new List<string>();
@@ -61,8 +72,8 @@ internal sealed class TaskbarSession : IDisposable
             if(number>screens.Count) value="Monitor is disconnected";
             else if(!windows.TryGetValue(screens[number-1].DeviceName,out var window)) value="Enable ‘Show my taskbar on all displays’ in Windows";
             else {
-                string path=Path.Combine(session!,"taskee-status-"+window.ToInt64()+".txt");
-                string initial=Path.Combine(session!,"taskee-status.txt");
+                string path=Path.Combine(directory,"taskee-status-"+window.ToInt64()+".txt");
+                string initial=Path.Combine(directory,"taskee-status.txt");
                 value=File.Exists(path)?File.ReadAllText(path).Trim():File.Exists(initial)?File.ReadAllText(initial).Trim():"Waiting for native taskbar layout";
                 if(value.Length==0) value="Waiting for native taskbar layout";
             }

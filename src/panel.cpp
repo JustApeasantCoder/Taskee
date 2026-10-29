@@ -33,13 +33,14 @@
 #include <vector>
 #include "layout_policy.h"
 #include "history_tooltip.h"
+#include "session_io.h"
 
 namespace x = winrt::Windows::UI::Xaml;
 namespace c = x::Controls;
 namespace f = winrt::Windows::Foundation;
 namespace u = winrt::Windows::UI::Core;
 static HMODULE module;
-static std::mutex logMutex;
+static std::shared_ptr<taskee::SessionIo> sessionIo;
 static constexpr CLSID TapId = {0x9e2a5b72,0x2be3,0x4ac1,{0x97,0x6f,0x3c,0x95,0x85,0x0b,0xe6,0xf1}};
 static x::FrameworkElement FindFrame(x::FrameworkElement const& weather);
 static x::FrameworkElement FindType(x::DependencyObject const& root,wchar_t const* name);
@@ -55,14 +56,7 @@ static std::wstring FilePath(wchar_t const* name) {
 }
 
 static void Log(std::wstring const& message) noexcept {
-    std::lock_guard lock(logMutex);
-    FILE* file{};
-    if (_wfopen_s(&file, FilePath(L"taskee-tap.log").c_str(), L"a, ccs=UTF-8") == 0) {
-        SYSTEMTIME time{}; GetLocalTime(&time);
-        fwprintf(file, L"%02u:%02u:%02u pid=%lu thread=%lu %s\n", time.wHour, time.wMinute,
-                 time.wSecond, GetCurrentProcessId(), GetCurrentThreadId(), message.c_str());
-        fclose(file);
-    }
+    if(sessionIo) sessionIo->Log(message);
 }
 
 class Watcher : public winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::non_agile> {
@@ -100,6 +94,12 @@ public:
         std::thread([this] {
             try {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            // Wait for file initialization on this subscription worker, never
+            // on Explorer's dispatcher, before enumerating the initial tree.
+            while(!sessionIo->Latest()) {
+                if(sessionIo->Finished()) throw winrt::hresult_error(E_FAIL,L"Session IO initialization failed");
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
             HRESULT hr = diagnostics.as<IVisualTreeService3>()->AdviseVisualTreeChange(this);
             Log(L"AdviseVisualTreeChange=" + std::to_wstring(static_cast<unsigned>(hr)));
             winrt::uninit_apartment();
@@ -169,11 +169,13 @@ struct Reservation {
     double expectedSlotRight{};
     double width{320};
     ULONGLONG started{};
-    HANDLE stop{}, owner{};
+    std::shared_ptr<const taskee::SessionSnapshot> snapshot;
     unsigned tick{};
     bool attached{};
     bool failed{}, stopped{};
-    ULONGLONG lastSnapshot{};
+    ULONGLONG lastTick{},lastSequence{},lastSlowLog{};
+    std::wstring hiddenReason;
+    bool visible{};
     taskee::LayoutValidation validation;
     taskee::BindingTicket binding{};
     std::vector<InstanceHandle> controls;
@@ -267,13 +269,17 @@ static unsigned MonitorNumber(HWND window) {
 }
 static void WriteStatus(std::wstring const& message,HWND window=nullptr) {
     std::wstring filename=window?L"taskee-status-"+std::to_wstring(reinterpret_cast<uintptr_t>(window))+L".txt":L"taskee-status.txt";
-    std::lock_guard lock(logMutex);
-    FILE* file{};
-    if (_wfopen_s(&file, FilePath(filename.c_str()).c_str(), L"w, ccs=UTF-8") == 0) {
-        fwprintf(file, L"%s\n", message.c_str()); fclose(file);
-    }
+    if(sessionIo) sessionIo->Status(std::move(filename),message);
 }
-static void Restore(std::shared_ptr<Reservation> const& state) {
+static void Hidden(std::shared_ptr<Reservation> const& state,std::wstring const& reason) {
+    if(state->hiddenReason!=reason) {
+        Log(L"PANEL_HIDE hwnd="+std::to_wstring(reinterpret_cast<uintptr_t>(state->window))+L" reason="+reason);
+        state->hiddenReason=reason;
+    }
+    state->visible=false;
+}
+static void Restore(std::shared_ptr<Reservation> const& state,std::wstring const& reason) {
+    Hidden(state,reason);
     for(auto const& tip:state->historyTips) if(tip) tip->Close();
     if (!state->attached) return;
     state->panel.Opacity(0);state->panel.IsHitTestVisible(false);
@@ -287,18 +293,16 @@ static void Restore(std::shared_ptr<Reservation> const& state) {
     state->validation.Reset();
     auto margin=state->repeater.Margin();
     bool exact=margin.Left==state->originalMargin.Left && margin.Right==state->originalMargin.Right && margin.Top==state->originalMargin.Top && margin.Bottom==state->originalMargin.Bottom;
-    Log(L"RESTORED exactMargin="+std::to_wstring(exact));
-    WriteStatus(L"Taskbar display is off · original spacing restored",state->window);
+    Log(L"RESTORED exactMargin="+std::to_wstring(exact)+L" reason="+reason);
 }
-static void Detach(std::shared_ptr<Reservation> const& state) {
+static void Detach(std::shared_ptr<Reservation> const& state,std::wstring const& reason=L"attachment abandoned") {
     if(!state || state->stopped) return;
     state->stopped=true;
     // Removed elements may no longer accept XAML operations. Always release
     // the timer and handles even when restoring their obsolete tree fails.
-    try {Restore(state);} catch(...) {Log(L"Obsolete taskbar tree could not be restored");}
+    try {Restore(state,reason);} catch(...) {Log(L"Obsolete taskbar tree could not be restored");}
     if(state->timer) {try {state->timer.Stop();state->timer.Tick(state->tickToken);} catch(...) { }}
-    if(state->owner) {CloseHandle(state->owner);state->owner=nullptr;}
-    if(state->stop) {CloseHandle(state->stop);state->stop=nullptr;}
+    state->snapshot.reset();
     state->texts.clear();state->historyTips.clear();state->columns.clear();state->panel=nullptr;state->weather=nullptr;
     state->repeater=nullptr;state->tray=nullptr;state->frame=nullptr;state->grid=nullptr;state->timer=nullptr;
 }
@@ -307,18 +311,6 @@ static x::Media::SolidColorBrush Brush(winrt::hstring const& hex) {
     auto color=static_cast<unsigned long>(std::stoul(text.substr(1),nullptr,16));
     return x::Media::SolidColorBrush(winrt::Windows::UI::Color{
         static_cast<uint8_t>(text.size()==9 ? color>>24 : 255),static_cast<uint8_t>(color>>16),static_cast<uint8_t>(color>>8),static_cast<uint8_t>(color)});
-}
-static j::JsonObject ReadPanel() {
-    HANDLE file=CreateFileW(FilePath(L"panel.json").c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(file==INVALID_HANDLE_VALUE) return nullptr;
-    LARGE_INTEGER size{};
-    if(!GetFileSizeEx(file,&size) || size.QuadPart<=0 || size.QuadPart>262144) {CloseHandle(file);return nullptr;}
-    std::string bytes(static_cast<size_t>(size.QuadPart),'\0');DWORD read{};
-    bool success=ReadFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&read,nullptr)!=FALSE;CloseHandle(file);
-    if(!success||read!=bytes.size()) return nullptr;
-    j::JsonObject result{nullptr};
-    if(!j::JsonObject::TryParse(winrt::to_hstring(bytes),result) || result.GetNamedNumber(L"version",0)!=1) return nullptr;
-    return result;
 }
 static double Bounded(j::JsonObject const& object,wchar_t const* name,double fallback,double min,double max) {
     double value=object.GetNamedNumber(name,fallback);return std::isfinite(value)?std::clamp(value,min,max):fallback;
@@ -383,39 +375,52 @@ static void UpdatePanel(std::shared_ptr<Reservation> const& state,j::JsonObject 
     double wanted=panel.Child().as<x::FrameworkElement>().DesiredSize().Width+padding*2;
     double minimum=Bounded(appearance,L"minimumWidth",0,0,600),maximum=Bounded(appearance,L"maximumWidth",620,std::max(100.0,minimum),1200);
     double width=taskee::PanelWidth(wanted,minimum,maximum,state->expectedSlotRight);
-    if(width<=0) {Restore(state);WriteStatus(L"Waiting for enough taskbar space",state->window);return;}
+    if(width<=0) {Restore(state,L"insufficient taskbar space");WriteStatus(L"Waiting for enough taskbar space",state->window);return;}
     if(rebuild||std::abs(width-state->width)>1 || !state->attached || std::abs(panel.Margin().Left-(state->expectedSlotRight-width))>.5) {
         state->width=width;panel.Width(width);panel.Margin({state->expectedSlotRight-width,0,0,0});
         x::Media::RectangleGeometry clip;clip.Rect({0,0,static_cast<float>(width),static_cast<float>(panel.Height())});panel.Clip(clip);
         auto margin=state->originalMargin;margin.Right+=width+8;state->repeater.Margin(margin);
         if(!state->attached) {state->grid.Children().Append(panel);state->attached=true;}
         panel.Opacity(0);
+        Hidden(state,L"layout settling");
         Log(L"LAYOUT width="+std::to_wstring(width)+L" columns="+std::to_wstring(columns.Size()));
     }
 }
 static void Sample(std::shared_ptr<Reservation> const& state) {
     if(state->stopped) return;
-    bool stopping = state->stop && WaitForSingleObject(state->stop, 0) == WAIT_OBJECT_0;
-    bool exited = state->owner && WaitForSingleObject(state->owner, 0) == WAIT_OBJECT_0;
-    if(stopping || exited) {
+    auto now=GetTickCount64();
+    if(state->lastTick && now-state->lastTick>2000) Log(L"UI_TICK_GAP hwnd="+std::to_wstring(reinterpret_cast<uintptr_t>(state->window))+L" ms="+std::to_wstring(now-state->lastTick));
+    state->lastTick=now;
+    state->snapshot=sessionIo->Latest(state->snapshot);
+    auto lifetime=state->snapshot?state->snapshot->lifetime:nullptr;
+    bool stopping = lifetime && lifetime->stop && WaitForSingleObject(lifetime->stop.get(), 0) != WAIT_TIMEOUT;
+    bool exited = lifetime && lifetime->owner && WaitForSingleObject(lifetime->owner.get(), 0) != WAIT_TIMEOUT;
+    bool ended=state->snapshot && state->snapshot->ended;
+    if(stopping || exited || ended) {
         bool first;
         {std::lock_guard lock(bindingMutex);first=!sessionStopped;sessionStopped=true;for(auto& [window,slot]:taskbars) slot.binding.Stop();}
-        Detach(state);
+        Detach(state,stopping?L"stop event signaled":exited?L"owner process exited":state->snapshot->error.empty()?L"session IO worker ended":state->snapshot->error);
         if(first && watcher) watcher->Stop();
+        sessionIo->Stop();
         return;
     }
-    if(!IsTaskbar(state->window)) {Detach(state);return;}
-    auto snapshot=ReadPanel();
-    if(!snapshot) { if(state->lastSnapshot&&GetTickCount64()-state->lastSnapshot>5000) {Restore(state);WriteStatus(L"Waiting for fresh app data · spacing restored",state->window);}return; }
-    auto timestamp=static_cast<ULONGLONG>(snapshot.GetNamedNumber(L"timestamp",0));
+    if(!IsTaskbar(state->window)) {Detach(state,L"taskbar window removed");return;}
+    auto cached=state->snapshot;
+    if(!cached || !cached->panel) {
+        Restore(state,L"waiting for readable snapshot");WriteStatus(L"Waiting for fresh app data · spacing restored",state->window);return;
+    }
+    auto snapshot=cached->panel;
+    auto timestamp=cached->timestamp;
     FILETIME ft{};GetSystemTimeAsFileTime(&ft);ULARGE_INTEGER value;value.LowPart=ft.dwLowDateTime;value.HighPart=ft.dwHighDateTime;
     ULONGLONG unixMs=value.QuadPart/10000-11644473600000ULL;
-    if(unixMs>timestamp+5000) {Restore(state);WriteStatus(L"App data is stale · spacing restored",state->window);return;}
-    state->lastSnapshot=GetTickCount64();
+    if(unixMs>timestamp+5000 || timestamp>unixMs+5000) {
+        if(state->hiddenReason!=L"stale app snapshot") Log(L"SNAPSHOT_STALE hwnd="+std::to_wstring(reinterpret_cast<uintptr_t>(state->window))+L" ageMs="+std::to_wstring(static_cast<LONGLONG>(unixMs)-static_cast<LONGLONG>(timestamp))+L" readError="+cached->error);
+        Restore(state,L"stale app snapshot");WriteStatus(L"App data is stale · spacing restored",state->window);return;
+    }
     unsigned number=MonitorNumber(state->window);
     if(!snapshot.GetNamedBoolean(L"enabled",false) || snapshot.GetNamedArray(L"columns").Size()==0 ||
         !taskee::MonitorSelected(number,snapshot.GetNamedBoolean(L"secondMonitor",false),snapshot.GetNamedBoolean(L"thirdMonitor",false))) {
-        Restore(state);state->failed=false;WriteStatus(L"Taskbar display is off · original spacing restored",state->window);return;
+        Restore(state,L"display disabled or monitor unselected");state->failed=false;WriteStatus(L"Taskbar display is off · original spacing restored",state->window);return;
     }
     if(state->failed) return;
     if(!state->attached) {
@@ -430,11 +435,16 @@ static void Sample(std::shared_ptr<Reservation> const& state) {
         // of retaining a screen coordinate captured at startup.
         state->expectedSlotRight=Bounds(state->tray,state->frame).X-state->trayGap;
     }
-    UpdatePanel(state,snapshot);
+    // A cached snapshot needs no repeated text measurement or tooltip rebuild.
+    // Geometry still follows tray changes on every UI tick.
+    if(!state->attached || state->lastSequence!=cached->sequence ||
+        std::abs(state->panel.Margin().Left-(state->expectedSlotRight-state->width))>.5) {
+        UpdatePanel(state,snapshot);state->lastSequence=cached->sequence;
+    }
     if(!state->attached) return;
     auto slot = state->weather?Bounds(state->weather,state->frame):f::Rect{};
     auto stats = Bounds(state->panel,state->frame);
-    auto repeater = FindName(state->frame, L"TaskbarFrameRepeater");
+    auto repeater = state->repeater;
     int overlaps{}; int buttons{}; int overflowButtons{}; float nearestRight{};
     if (repeater) {
         auto count = x::Media::VisualTreeHelper::GetChildrenCount(repeater);
@@ -462,7 +472,13 @@ static void Sample(std::shared_ptr<Reservation> const& state) {
     auto tray=Bounds(state->tray,state->frame);
     bool trayOverlap=stats.X+stats.Width>tray.X+1;
     bool good=!overlaps && !weatherOverlap && !outside && held && !trayOverlap;
-    if(!good) for(auto const& tip:state->historyTips) if(tip) tip->Close();
+    if(!good) {
+        Hidden(state,L"layout overlap or reservation moved");
+        for(auto const& tip:state->historyTips) if(tip) tip->Close();
+    } else if(!state->visible) {
+        Log(L"PANEL_SHOW hwnd="+std::to_wstring(reinterpret_cast<uintptr_t>(state->window))+L" previousReason="+state->hiddenReason);
+        state->hiddenReason.clear();state->visible=true;
+    }
     state->panel.Opacity(good ? state->opacity : 0.0);
     state->panel.IsHitTestVisible(good);
     std::wstring status=good?L"Connected · native taskbar space reserved":L"Waiting for taskbar layout";
@@ -476,7 +492,7 @@ static void Sample(std::shared_ptr<Reservation> const& state) {
     if (state->validation.Observe(good,GetTickCount64())) {
         Log(L"VALIDATION_FAIL slot "+Describe(slot)+L" stats "+Describe(stats)+L" expectedRight="+std::to_wstring(state->expectedSlotRight)+L" appOverlaps="+std::to_wstring(overlaps)+L" weatherOverlap="+std::to_wstring(weatherOverlap)+L" outside="+std::to_wstring(outside)+L" held="+std::to_wstring(held)+L" trayOverlap="+std::to_wstring(trayOverlap)+L" margin="+std::to_wstring(state->repeater.Margin().Right));
         Log(L"FAILED reservation validation; restoring immediately");
-        Restore(state);
+        Restore(state,L"reservation validation failed");
         state->failed=true;WriteStatus(L"Windows did not honor the reservation · spacing restored. Toggle the display off and on to retry.",state->window);
     }
 }
@@ -489,6 +505,8 @@ static bool Attach(x::FrameworkElement const& frame,HWND window,taskee::BindingT
     if (!grid || !repeater || !trayElement) { Log(L"Unsupported taskbar root; no changes");return false; }
     auto weather=FindType(frame,L"Taskbar.AugmentedEntryPointButton");
     auto state=std::make_shared<Reservation>();
+    state->snapshot=sessionIo->Latest();
+    if(!state->snapshot || !state->snapshot->lifetime || !state->snapshot->lifetime->owner || !state->snapshot->lifetime->stop || state->snapshot->ended) return false;
     struct AttachmentGuard {
         std::shared_ptr<Reservation> state;
         bool committed{};
@@ -507,14 +525,6 @@ static bool Attach(x::FrameworkElement const& frame,HWND window,taskee::BindingT
     state->originalMargin=repeater.Margin();
     auto before=weather?Bounds(weather,frame):f::Rect{};
     state->expectedSlotRight=before.Width>0?before.X+before.Width:Bounds(trayElement,frame).X-12;
-    DWORD ownerPid{};
-    std::wifstream config(FilePath(L"taskee-owner.txt")); config>>ownerPid;
-    state->owner=OpenProcess(SYNCHRONIZE,FALSE,ownerPid);
-    std::wstring eventName;{std::wifstream file(FilePath(L"taskee-event.txt"));std::getline(file,eventName);}
-    state->stop=OpenEventW(SYNCHRONIZE,FALSE,eventName.c_str());
-    if (!state->owner || !state->stop) {
-        Log(L"Controller absent; no changes");return false;
-    }
     Log(L"BEFORE weather "+Describe(before)+L" repeaterWidth="+std::to_wstring(repeater.ActualWidth())+
         L" marginRight="+std::to_wstring(state->originalMargin.Right));
     c::Border panel; panel.Name(L"TaskeeTaskbarPanel");panel.Height(44);
@@ -535,7 +545,12 @@ static bool Attach(x::FrameworkElement const& frame,HWND window,taskee::BindingT
     state->started=GetTickCount64();
     state->timer=x::DispatcherTimer(); state->timer.Interval(std::chrono::milliseconds(500));
     state->tickToken=state->timer.Tick([state](auto const&,auto const&) {
-        try { Sample(state); } catch (...) { Log(L"Sample failed; restoring");try {Restore(state);state->failed=true;WriteStatus(L"Taskbar rendering failed · spacing restored",state->window);} catch (...) {Log(L"Restore failed");} }
+        auto started=GetTickCount64();
+        try { Sample(state); } catch (...) { Log(L"Sample failed; restoring hr="+std::to_wstring(static_cast<unsigned>(winrt::to_hresult())));try {Restore(state,L"render exception");state->failed=true;WriteStatus(L"Taskbar rendering failed · spacing restored",state->window);} catch (...) {Log(L"Restore failed");} }
+        auto elapsed=GetTickCount64()-started;
+        if(elapsed>=100 && (!state->lastSlowLog || GetTickCount64()-state->lastSlowLog>=5000)) {
+            state->lastSlowLog=GetTickCount64();Log(L"UI_SAMPLE_SLOW hwnd="+std::to_wstring(reinterpret_cast<uintptr_t>(state->window))+L" ms="+std::to_wstring(elapsed));
+        }
     });
     bool current;
     {
@@ -579,7 +594,7 @@ static void QueueTaskbar(x::FrameworkElement const& frame,InstanceHandle frameHa
             }
             // Replacements for this window share its dispatcher. Other taskbars
             // keep their own timers, controls, and original margins.
-            Detach(previous);
+            Detach(previous,L"taskbar controls replaced");
             if(Attach(frame,window,*ticket)) return;
         } catch(...) {Log(L"Attach failed="+std::to_wstring(static_cast<unsigned>(winrt::to_hresult())));}
         if(ticket) {std::lock_guard lock(bindingMutex);taskbars[window].binding.Failed(*ticket);}
@@ -603,7 +618,7 @@ static void QueueTaskbarRemoval(InstanceHandle handle) {
         auto frame=previous->frame;
         frame.Dispatcher().RunAsync(u::CoreDispatcherPriority::Low,[previous,frame] {
             try {
-                Detach(previous);
+                Detach(previous,L"taskbar visual removed");
                 // A newly bound tree may already have replaced this reservation.
                 {std::lock_guard lock(bindingMutex);
                     auto found=taskbars.find(previous->window);
@@ -626,6 +641,7 @@ public:
     HRESULT STDMETHODCALLTYPE SetSite(IUnknown* value) noexcept override {
         try {
             site.copy_from(value);
+            if(site && !sessionIo) sessionIo=taskee::SessionIo::Open(FilePath(L""));
             Log(L"SetSite");
             WriteStatus(L"Waiting for Windows taskbar controls");
             if (site && !watcher) { watcher = winrt::make_self<Watcher>(site); watcher->Start(); }
