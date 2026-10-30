@@ -1,5 +1,6 @@
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Threading.Channels;
 
 namespace Taskee.App;
 internal static class Program
@@ -25,22 +26,38 @@ internal static class Program
         if(!pipeName.StartsWith("Taskee.Sensors.") || !int.TryParse(Argument("--owner"),out int ownerId)) return 2;
         try {
             using var owner=Process.GetProcessById(ownerId);
-            using var pipe=new NamedPipeClientStream(".",pipeName,PipeDirection.Out,PipeOptions.Asynchronous);
+            using var pipe=new NamedPipeClientStream(".",pipeName,PipeDirection.InOut,PipeOptions.Asynchronous);
             await pipe.ConnectAsync(8000);
-            using var collector=new SensorCollector();
+            using var reader=new StreamReader(pipe,Encoding.UTF8,false,1024,true);
             using var writer=new StreamWriter(pipe,new UTF8Encoding(false),65536,true) { AutoFlush=true };
-            while(!owner.HasExited && pipe.IsConnected) {
-                var config=ConfigStore.Load();
+            async Task<SensorOptions?> ReadOptions() {
+                using var timeout=new CancellationTokenSource(20000);
+                string? line=await reader.ReadLineAsync(timeout.Token);
+                if(line==null) return null;
+                if(line.Length>4096) throw new InvalidDataException("Sensor options too large");
+                return (JsonSerializer.Deserialize<SensorOptions>(line,SensorService.WireJson)??throw new InvalidDataException("Missing sensor options")).Validated();
+            }
+            var config=await ReadOptions();
+            using var collector=new SensorCollector();
+            while(config!=null && !owner.HasExited && pipe.IsConnected) {
                 collector.AfterburnerEnabled=config.AfterburnerBridge;
                 var frame=collector.Sample();
                 frame.SampleIntervalMs=config.RefreshMs;
                 await writer.WriteLineAsync(JsonSerializer.Serialize(frame,SensorService.WireJson));
-                await Task.Delay(config.RefreshMs);
+                config=await ReadOptions();
+                if(config!=null) await Task.Delay(config.RefreshMs);
             }
             return 0;
         } catch(Exception ex) { Log("Sensor helper: "+ex.Message); return 1; }
     }
-    internal static void Log(string message) {
-        try { Directory.CreateDirectory(ConfigStore.DirectoryPath); string path=Path.Combine(ConfigStore.DirectoryPath,"app.log");if(File.Exists(path)&&new FileInfo(path).Length>2_000_000) File.Move(path,path+".old",true);File.AppendAllText(path,DateTime.Now.ToString("s")+" "+message+Environment.NewLine); } catch { }
-    }
+    private static readonly Lazy<Channel<string>> logs=new(()=> {
+        var queue=Channel.CreateBounded<string>(new BoundedChannelOptions(256) {SingleReader=true,FullMode=BoundedChannelFullMode.DropOldest});
+        _=Task.Run(async()=> {
+            await foreach(string line in queue.Reader.ReadAllAsync()) {
+                try {Directory.CreateDirectory(ConfigStore.DirectoryPath);string path=Path.Combine(ConfigStore.DirectoryPath,"app.log");if(File.Exists(path)&&new FileInfo(path).Length>2_000_000) File.Move(path,path+".old",true);await File.AppendAllTextAsync(path,line+Environment.NewLine);}catch {}
+            }
+        });
+        return queue;
+    });
+    internal static void Log(string message)=>logs.Value.Writer.TryWrite(DateTime.Now.ToString("s")+" "+message);
 }

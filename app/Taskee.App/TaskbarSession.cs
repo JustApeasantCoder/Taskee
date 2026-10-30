@@ -6,30 +6,26 @@ internal sealed class TaskbarSession : IDisposable
     private string? session;
     private EventWaitHandle? stop;
     private Process? bridge;
+    private SharedPanelChannel? channel;
+    private readonly Dictionary<long,string> statuses=[];
     private uint explorer;
     private bool attaching;
+    private bool disposed;
     private long retry;
     public string Status { get; private set; }="Connecting to taskbar";
     public string? SessionPath=>session;
+    internal bool PublicationPaused {get;set;}
     public async Task Update(PanelSnapshot panel)
     {
+        if(disposed) return;
         uint pid=GetExplorer();
-        if(pid!=explorer) { stop?.Set();stop?.Dispose();stop=null;CloseBridge();session=null;explorer=pid;retry=0; }
+        if(pid!=explorer) { Reset();explorer=pid;retry=0; }
         if(session!=null) {
             try {
-                string directory=session;
-                uint ownerExplorer=explorer;
-                // Serialize configuration on its owning dispatcher. Perform
-                // disk publication and native-status reads on a worker.
+                // The live path touches memory only and never waits for a peer.
                 string json=JsonSerializer.Serialize(panel,SensorService.WireJson);
-                Status=await Task.Run(()=> {
-                    long started=Environment.TickCount64;
-                    ConfigStore.AtomicWrite(Path.Combine(directory,"panel.json"),json);
-                    string status=ReadStatus(panel,directory,ownerExplorer);
-                    long elapsed=Environment.TickCount64-started;
-                    if(elapsed>=250) Program.Log($"Taskbar IO slow: {elapsed} ms session={directory}");
-                    return status;
-                });
+                if(!PublicationPaused) channel!.TryPublish(json);
+                Status=ReadStatus(panel);
             } catch(Exception ex) { Status="Taskbar connection: "+ex.Message; }
             return;
         }
@@ -43,45 +39,51 @@ internal sealed class TaskbarSession : IDisposable
             using var settings=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
             if(Convert.ToInt32(settings?.GetValue("TaskbarAl",1))!=0) { Status="Choose left taskbar alignment in Windows for this first release";return; }
             string directory=Path.Combine(AppContext.BaseDirectory,"runtime","sessions",DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N")[..8]);
-            Directory.CreateDirectory(directory);File.Copy(source,Path.Combine(directory,"TaskeePanel.dll"));
-            File.WriteAllText(Path.Combine(directory,"taskee-owner.txt"),Environment.ProcessId.ToString());
             string eventName=@"Local\Taskee.Panel.Stop."+Guid.NewGuid().ToString("N");
             stop=new EventWaitHandle(false,EventResetMode.ManualReset,eventName);
-            File.WriteAllText(Path.Combine(directory,"taskee-event.txt"),eventName);
-            ConfigStore.AtomicWrite(Path.Combine(directory,"panel.json"),JsonSerializer.Serialize(panel,SensorService.WireJson));
+            channel=new SharedPanelChannel();channel.TryPublish(JsonSerializer.Serialize(panel,SensorService.WireJson));
+            string channelNames=channel.Name+"\n"+channel.GateName+"\n";
+            // Bootstrap files and the unique DLL copy are needed only at attach.
+            await Task.Run(()=> {
+                Directory.CreateDirectory(directory);File.Copy(source,Path.Combine(directory,"TaskeePanel.dll"));
+                File.WriteAllText(Path.Combine(directory,"taskee-owner.txt"),Environment.ProcessId.ToString());
+                File.WriteAllText(Path.Combine(directory,"taskee-event.txt"),eventName);
+                File.WriteAllText(Path.Combine(directory,"taskee-ipc.txt"),channelNames);
+            });
+            if(disposed) return;
             int hr=await Attach(pid,Path.Combine(directory,"TaskeePanel.dll"));
             Program.Log($"Taskbar attachment pid={pid} hr=0x{hr:X8} session={directory}");
-            if(hr<0) { stop.Set();stop.Dispose();stop=null;Status=$"Taskbar connection failed (0x{hr:X8})";retry=Environment.TickCount64+30000; }
+            if(hr<0) { Reset();Status=$"Taskbar connection failed (0x{hr:X8})";retry=Environment.TickCount64+30000; }
             else { session=directory;Status="Waiting for native taskbar layout"; }
-        } catch(Exception ex) { Program.Log(ex.ToString());Status=ex.Message;retry=Environment.TickCount64+30000; }
+        } catch(Exception ex) { Reset();Program.Log(ex.ToString());Status=ex.Message;retry=Environment.TickCount64+30000; }
         finally { attaching=false; }
     }
-    private static string ReadStatus(PanelSnapshot panel,string directory,uint explorerPid)
+    private string ReadStatus(PanelSnapshot panel)
     {
         if(!panel.Enabled) return "Taskbar display is off";
         var screens=System.Windows.Forms.Screen.AllScreens.OrderByDescending(s=>s.Primary).ThenBy(s=>s.Bounds.Left).ThenBy(s=>s.Bounds.Top).ToList();
         var windows=new Dictionary<string,IntPtr>();
         EnumWindows((window,_)=> {
             GetWindowThreadProcessId(window,out uint pid);var name=new StringBuilder(64);GetClassName(window,name,name.Capacity);
-            if(pid==explorerPid && name.ToString() is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") windows[System.Windows.Forms.Screen.FromHandle(window).DeviceName]=window;
+            if(pid==explorer && name.ToString() is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") windows[System.Windows.Forms.Screen.FromHandle(window).DeviceName]=window;
             return true;
         },IntPtr.Zero);
-        var statuses=new List<string>();
+        var lines=new List<string>();
         foreach(int number in new[]{1,2,3}.Where(n=>n==1 || (n==2&&panel.SecondMonitor) || (n==3&&panel.ThirdMonitor))) {
             string value;
             if(number>screens.Count) value="Monitor is disconnected";
             else if(!windows.TryGetValue(screens[number-1].DeviceName,out var window)) value="Enable ‘Show my taskbar on all displays’ in Windows";
             else {
-                string path=Path.Combine(directory,"taskee-status-"+window.ToInt64()+".txt");
-                string initial=Path.Combine(directory,"taskee-status.txt");
-                value=File.Exists(path)?File.ReadAllText(path).Trim():File.Exists(initial)?File.ReadAllText(initial).Trim():"Waiting for native taskbar layout";
+                long key=window.ToInt64();
+                if(channel!.TryReadStatus(key,out string current)) statuses[key]=current;
+                value=statuses.GetValueOrDefault(key)??"Waiting for native taskbar layout";
                 if(value.Length==0) value="Waiting for native taskbar layout";
             }
-            statuses.Add($"Monitor {number}: {value}");
+            lines.Add($"Monitor {number}: {value}");
         }
-        string? pending=statuses.FirstOrDefault(s=>!s.Contains(": Connected ·",StringComparison.Ordinal));
-        string summary=pending?.Split('\n')[0]??(statuses.Count==1?"Connected · native taskbar space reserved":$"Connected on {statuses.Count} monitors");
-        return summary+"\n"+string.Join("\n",statuses);
+        string? pending=lines.FirstOrDefault(s=>!s.Contains(": Connected ·",StringComparison.Ordinal));
+        string summary=pending?.Split('\n')[0]??(lines.Count==1?"Connected · native taskbar space reserved":$"Connected on {lines.Count} monitors");
+        return summary+"\n"+string.Join("\n",lines);
     }
     private async Task<int> Attach(uint pid,string dll)
     {
@@ -95,7 +97,8 @@ internal sealed class TaskbarSession : IDisposable
         return unchecked((int)hr);
     }
     private void CloseBridge() {try {if(bridge!=null&&!bridge.HasExited) bridge.Kill();}catch {}bridge?.Dispose();bridge=null;}
-    public void Dispose() { stop?.Set();stop?.Dispose();stop=null;CloseBridge(); }
+    private void Reset() {stop?.Set();stop?.Dispose();stop=null;CloseBridge();session=null;channel?.Dispose();channel=null;statuses.Clear();}
+    public void Dispose() {disposed=true;Reset();}
     internal static uint GetExplorer() { GetWindowThreadProcessId(FindWindow("Shell_TrayWnd",null),out uint pid);return pid; }
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern IntPtr FindWindow(string name,string? title);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);

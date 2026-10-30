@@ -1,4 +1,5 @@
 #include "session_io.h"
+#include "panel_channel.h"
 #include <winrt/Windows.Foundation.h>
 #include <algorithm>
 #include <chrono>
@@ -10,10 +11,11 @@
 namespace taskee {
 namespace j=winrt::Windows::Data::Json;
 namespace {
-struct FileReader {
+struct MemoryReader {
     std::wstring directory;
-    std::string previousBytes;
+    std::string bytes;
     std::shared_ptr<const SessionLifetime> lifetime;
+    std::unique_ptr<PanelChannel> channel;
     j::JsonObject panel{nullptr};
     ULONGLONG sequence{};
     std::shared_ptr<const SessionSnapshot> operator()() {
@@ -23,6 +25,9 @@ struct FileReader {
             {std::wifstream file(directory+L"taskee-event.txt");std::getline(file,event);}
             handles->owner.attach(OpenProcess(SYNCHRONIZE,FALSE,pid));
             handles->stop.attach(OpenEventW(SYNCHRONIZE,FALSE,event.c_str()));
+            std::wstring mapping,mutex;
+            {std::wifstream file(directory+L"taskee-ipc.txt");std::getline(file,mapping);std::getline(file,mutex);}
+            channel=std::make_unique<PanelChannel>(mapping,mutex);
             lifetime=std::move(handles);
         }
         auto result=std::make_shared<SessionSnapshot>();result->lifetime=lifetime;
@@ -32,23 +37,16 @@ struct FileReader {
         result->ended=!result->error.empty();
         if(result->ended) return result;
         try {
-            HANDLE raw=CreateFileW((directory+L"panel.json").c_str(),GENERIC_READ,
-                FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-            if(raw==INVALID_HANDLE_VALUE) winrt::throw_last_error();
-            winrt::handle file(raw);
-            LARGE_INTEGER size{};winrt::check_bool(GetFileSizeEx(file.get(),&size));
-            if(size.QuadPart<=0 || size.QuadPart>262144) throw winrt::hresult_invalid_argument(L"Snapshot size is outside 1–262144 bytes");
-            std::string bytes(static_cast<size_t>(size.QuadPart),'\0');DWORD count{};
-            winrt::check_bool(ReadFile(file.get(),bytes.data(),static_cast<DWORD>(bytes.size()),&count,nullptr));
-            if(count!=bytes.size()) throw winrt::hresult_invalid_argument(L"Incomplete snapshot read");
-            if(!panel || bytes!=previousBytes) {
+            uint64_t next=sequence;
+            channel->Read(bytes,next);
+            if(!bytes.empty() && (!panel || next!=sequence)) {
                 j::JsonObject parsed{nullptr};
                 if(!j::JsonObject::TryParse(winrt::to_hstring(bytes),parsed) || parsed.GetNamedNumber(L"version",0)!=1)
                     throw winrt::hresult_invalid_argument(L"Invalid snapshot JSON or version");
                 double timestamp=parsed.GetNamedNumber(L"timestamp",0);
                 if(!std::isfinite(timestamp) || timestamp<1 || timestamp>1e15)
                     throw winrt::hresult_invalid_argument(L"Invalid snapshot timestamp");
-                panel=std::move(parsed);previousBytes=std::move(bytes);++sequence;
+                panel=std::move(parsed);sequence=next;
             }
         } catch(...) {result->error=winrt::to_message().c_str();}
         result->panel=panel;result->sequence=sequence;
@@ -64,22 +62,19 @@ void WriteFiles(std::wstring const& directory,SessionOutput const& batch) {
             fclose(file);
         }
     }
-    for(auto const& [name,message]:batch.statuses) {
-        FILE* file{};
-        if(_wfopen_s(&file,(directory+name).c_str(),L"w, ccs=UTF-8")==0) {
-            fwprintf(file,L"%s\n",message.c_str());fclose(file);
-        }
-    }
 }
 }
 std::shared_ptr<SessionIo> SessionIo::Open(std::wstring const& directory) {
-    auto reader=std::make_shared<FileReader>();reader->directory=directory;
-    return Start([reader]{return (*reader)();},[directory](auto const& batch){WriteFiles(directory,batch);});
+    auto reader=std::make_shared<MemoryReader>();reader->directory=directory;
+    return Start([reader]{return (*reader)();},[directory](auto const& batch){WriteFiles(directory,batch);},
+        [reader](auto const& statuses){return reader->channel && reader->channel->Status(statuses);});
 }
-std::shared_ptr<SessionIo> SessionIo::Start(Reader reader,Writer writer) {
-    auto result=std::shared_ptr<SessionIo>(new SessionIo(std::move(reader),std::move(writer)));
+std::shared_ptr<SessionIo> SessionIo::Start(Reader reader,Writer writer,StatusWriter statuses) {
+    auto result=std::shared_ptr<SessionIo>(new SessionIo(std::move(reader),std::move(writer),std::move(statuses)));
+    result->separateStatus=static_cast<bool>(result->statusWrite);
     // The thread owns its state until disk operations finish. Stop never joins
     // a potentially blocked disk operation from Explorer's UI thread.
+    std::thread([result]{result->RunWriter();}).detach();
     std::thread([result]{result->Run();}).detach();return result;
 }
 std::shared_ptr<const SessionSnapshot> SessionIo::Latest(std::shared_ptr<const SessionSnapshot> previous) noexcept {
@@ -94,6 +89,7 @@ void SessionIo::Log(std::wstring message) noexcept {
         std::unique_lock lock(gate,std::try_to_lock);
         if(!lock.owns_lock() || output.logs.size()>=256) {++dropped;return;}
         output.logs.push_back(std::move(message));
+        wake.notify_all();
     } catch(...) {++dropped;}
 }
 void SessionIo::Status(std::wstring filename,std::wstring message) noexcept {
@@ -106,11 +102,32 @@ void SessionIo::Status(std::wstring filename,std::wstring message) noexcept {
 void SessionIo::Stop() noexcept {stopping.store(true);wake.notify_all();}
 void SessionIo::Flush() {
     SessionOutput batch;
-    {std::lock_guard lock(gate);std::swap(batch,output);}
+    {std::lock_guard lock(gate);batch.logs.swap(output.logs);if(!separateStatus) batch.statuses.swap(output.statuses);}
     auto lost=dropped.exchange(0);
     if(lost) batch.logs.push_back(L"IO_QUEUE dropped diagnostic messages="+std::to_wstring(lost));
     // Never hold the mailbox lock during file operations.
     if(!batch.logs.empty() || !batch.statuses.empty()) write(batch);
+}
+void SessionIo::FlushStatuses() {
+    if(!separateStatus) return;
+    std::map<std::wstring,std::wstring> batch;
+    {std::lock_guard lock(gate);batch.swap(output.statuses);}
+    if(!batch.empty() && !statusWrite(batch)) {
+        std::lock_guard lock(gate);
+        for(auto& [name,message]:batch) if(output.statuses.size()<8) output.statuses.try_emplace(std::move(name),std::move(message));
+    }
+}
+void SessionIo::RunWriter() noexcept {
+    try {
+        while(!stopping.load()) {
+            auto started=GetTickCount64();Flush();auto elapsed=GetTickCount64()-started;
+            if(elapsed>=250) Log(L"IO_SLOW phase=diagnostic-write ms="+std::to_wstring(elapsed));
+            std::unique_lock lock(gate);
+            wake.wait_for(lock,std::chrono::milliseconds(250),[this]{return stopping.load() || !output.logs.empty();});
+        }
+        Flush();
+    } catch(...) {}
+    write={};writerFinished.store(true);
 }
 void SessionIo::Run() noexcept {
     bool initialized=false;
@@ -121,7 +138,7 @@ void SessionIo::Run() noexcept {
             auto started=GetTickCount64();
             auto value=read();
             auto elapsed=GetTickCount64()-started;
-            if(elapsed>=250) Log(L"IO_SLOW phase=snapshot-read-parse ms="+std::to_wstring(elapsed));
+            if(elapsed>=250) Log(L"IPC_SLOW phase=snapshot-read-parse ms="+std::to_wstring(elapsed));
             if(value && value->error!=previousError) {
                 Log(value->error.empty()?L"SNAPSHOT_READ recovered":L"SNAPSHOT_READ error="+value->error);
                 previousError=value->error;
@@ -130,23 +147,20 @@ void SessionIo::Run() noexcept {
             {std::lock_guard lock(gate);latest.swap(value);}
             bool ended=latest && latest->ended;
             value.reset();
-            started=GetTickCount64();Flush();elapsed=GetTickCount64()-started;
-            if(elapsed>=250) Log(L"IO_SLOW phase=diagnostic-write ms="+std::to_wstring(elapsed));
+            FlushStatuses();
             if(ended) break;
             std::unique_lock lock(gate);
-            wake.wait_for(lock,std::chrono::milliseconds(250),[this]{return stopping.load();});
+            wake.wait_for(lock,std::chrono::milliseconds(100),[this]{return stopping.load();});
         }
-        Flush();
     } catch(...) {
         Log(L"IO_WORKER failed="+std::wstring(winrt::to_message()));
-        try {Flush();}catch(...) {}
     }
     // Inactive DLL sessions remain loaded until Explorer exits. Release their
     // cached JSON, reader and controller handles when the worker ends.
     auto terminal=std::make_shared<SessionSnapshot>();terminal->ended=true;
     std::shared_ptr<const SessionSnapshot> retired;
     {std::lock_guard lock(gate);if(latest && latest->ended) terminal->error=latest->error;retired=std::move(latest);latest=terminal;}
-    retired.reset();read={};write={};
+    retired.reset();read={};statusWrite={};Stop();
     if(initialized) winrt::uninit_apartment();
     finished.store(true);
 }

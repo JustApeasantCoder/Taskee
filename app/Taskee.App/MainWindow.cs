@@ -30,6 +30,8 @@ public sealed class MainWindow : Window
     private readonly Dictionary<string,TextBlock> cardValues=[];
     private readonly Dictionary<string,TextBlock> previewValues=[];
     private string previewLayout="";
+    private string stallInitial="",stallUnavailable="";
+    private long frameCount,stallFrames;
     private readonly Dictionary<string,Button> navigation=[];
     private ListBox? cards;
     private StackPanel? editor;
@@ -49,10 +51,11 @@ public sealed class MainWindow : Window
     public MainWindow(string[] args)
     {
         arguments=args;testing=args.Contains("--ui-test");
-        bool temporary=testing||args.Contains("--integration-test")||args.Contains("--label-test");
+        bool temporary=testing||args.Contains("--integration-test")||args.Contains("--label-test")||args.Contains("--ipc-stall-test");
         string? testPath=testing?args.SkipWhile(a=>a!="--settings-path").Skip(1).FirstOrDefault():null;
         settings=ConfigStore.Open(temporary?testPath??Path.Combine(Path.GetTempPath(),"Taskee-QA-"+Guid.NewGuid().ToString("N"),"settings.json"):null);
         config=settings.Configuration;autosave=new(settings);
+        if(args.Contains("--ipc-stall-test")) config.SecondMonitor=true;
         string suffix=testing&&args.Contains("--no-taskbar")?".QA."+Environment.ProcessId:"";
         showSignal=new(false,EventResetMode.AutoReset,@"Local\Taskee.ShowOptions"+suffix);
         exitSignal=new(false,EventResetMode.AutoReset,@"Local\Taskee.Exit"+suffix);
@@ -67,6 +70,7 @@ public sealed class MainWindow : Window
         saveTimer.Interval=TimeSpan.FromMilliseconds(450);saveTimer.Tick+=(s,e)=>Save();
         sensors.Frame+=value=>Dispatcher.BeginInvoke(()=>OnFrame(value));
         sensors.Status+=value=>Dispatcher.BeginInvoke(()=>sensorStatus.Text=value);
+        sensors.Configure(config.RefreshMs,config.AfterburnerBridge);
         if(!testing) { if(!temporary&&settings.IsNew) {autosave.Changed(Environment.TickCount64);saveTimer.Start();}sensors.Start(); }
         timer.Interval=TimeSpan.FromMilliseconds(500);timer.Tick+=async(s,e)=>await Tick();timer.Start();
     }
@@ -213,6 +217,7 @@ public sealed class MainWindow : Window
     }
     private void Changed(object? sender,PropertyChangedEventArgs e)
     {
+        if(sender==config && e.PropertyName is nameof(AppConfig.RefreshMs) or nameof(AppConfig.AfterburnerBridge)) sensors.Configure(config.RefreshMs,config.AfterburnerBridge);
         autosave.Changed(Environment.TickCount64);saveStatus.Text=autosave.Status;saveTimer.Stop();if(settings.CanSave) saveTimer.Start();
         if(sender is StatConfig stat) {
             if(e.PropertyName==nameof(StatConfig.Metric)) { stat.Device="auto";stat.Sensor="";stat.Unit="auto";stat.Label=Catalog.Label(stat.Metric); }
@@ -240,7 +245,7 @@ public sealed class MainWindow : Window
     }
     private void OnFrame(SensorFrame value)
     {
-        frame=value;sensorStatus.Text="";
+        frame=value;frameCount++;sensorStatus.Text="";
         string signature=string.Join('|',value.Devices.Select(d=>d.Id))+string.Join('|',value.Adapters.Select(a=>a.Id))+string.Join('|',value.Sensors.Select(s=>s.Id));
         if(signature!=deviceSignature) { deviceSignature=signature;if(page=="Taskbar") BuildEditor(); }
         if(page=="Sensors") UpdateInventory();
@@ -255,11 +260,13 @@ public sealed class MainWindow : Window
             UpdatePreview(panel);
             foreach(var column in panel.Columns) foreach(var item in column.Items) if(cardValues.TryGetValue(item.Id,out var label)) {label.Text=item.Value;label.Foreground=B(item.Color);HistoryToolTip.Set(label,item,config.Appearance.Tooltips);}
             if(readingInfo!=null&&Selected is StatConfig selected&&engine.Last.TryGetValue(selected.Id,out var reading)) {readingInfo.Text=reading.Value.HasValue?"":reading.Status;readingInfo.Visibility=reading.Value.HasValue?Visibility.Collapsed:Visibility.Visible;}
+            if(arguments.Contains("--ipc-stall-test")) taskbar.PublicationPaused=Environment.TickCount64-started is >=5000 and <13500;
             if(!arguments.Contains("--no-taskbar")) await taskbar.Update(panel);
             string taskbarStatus=taskbar.Status.Split('\n')[0];connection.Text=taskbarStatus.StartsWith("Connected ·",StringComparison.Ordinal)?"Connected":taskbarStatus;connection.ToolTip=null;CheckNotifications(panel);
             if(testing) UiTest();
             if(arguments.Contains("--integration-test")) IntegrationTest();
             if(arguments.Contains("--label-test")) LabelTest();
+            if(arguments.Contains("--ipc-stall-test")) StallTest();
         } catch(Exception ex) { Program.Log(ex.ToString());connection.Text=ex.Message; }
         finally { updating=false; }
     }
@@ -368,6 +375,30 @@ public sealed class MainWindow : Window
         else if(elapsed>25000&&testStage==5) {Capture("live-appearance");ShowPage("Sensors");testStage++;}
         else if(elapsed>27000&&testStage==6) {Capture("live-sensors");ShowPage("General");testStage++;}
         else if(elapsed>29000&&testStage==7) {Capture("live-general");Program.Log("Integration test complete");Exit();}
+    }
+    private void StallTest()
+    {
+        long elapsed=Environment.TickCount64-started;
+        string Widths(string value)=>string.Join('|',value.Split('\n').Where(line=>line.StartsWith("Width=",StringComparison.Ordinal)));
+        string directory=arguments.SkipWhile(a=>a!="--capture-dir").Skip(1).FirstOrDefault()??Path.GetTempPath();
+        try {
+            if(elapsed>4000 && testStage==0) {
+                if(!taskbar.Status.StartsWith("Connected",StringComparison.Ordinal)) {if(elapsed>8000) throw new Exception("Initial taskbars did not connect");return;}
+                stallInitial=taskbar.Status;stallFrames=frameCount;testStage++;
+            } else if(elapsed>11500 && testStage==1) {
+                stallUnavailable=taskbar.Status;
+                if(!stallUnavailable.Contains("Connected · waiting for fresh readings",StringComparison.Ordinal) || Widths(stallUnavailable)!=Widths(stallInitial)) throw new Exception("Stale readings removed or resized the taskbar panels");
+                if(frameCount<=stallFrames || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-frame.Timestamp>5000) throw new Exception("Sensor pipe stopped during the publication pause");
+                testStage++;
+            } else if(elapsed>16500 && testStage==2) {
+                if(!taskbar.Status.StartsWith("Connected",StringComparison.Ordinal) || taskbar.Status.Contains("waiting for fresh readings",StringComparison.Ordinal) || Widths(taskbar.Status)!=Widths(stallInitial)) throw new Exception("Panels did not recover in place after publication resumed");
+                Directory.CreateDirectory(directory);
+                File.WriteAllText(Path.Combine(directory,"ipc-stall-checks.json"),JsonSerializer.Serialize(new {Passed=true,Initial=stallInitial,Unavailable=stallUnavailable,Recovered=taskbar.Status,FramesDuringTest=frameCount-stallFrames,Session=taskbar.SessionPath}));
+                Exit();
+            }
+        } catch(Exception ex) {
+            Directory.CreateDirectory(directory);File.WriteAllText(Path.Combine(directory,"ipc-stall-checks.json"),JsonSerializer.Serialize(new {Passed=false,Error=ex.ToString()}));Exit(1);
+        }
     }
     private void Capture(string name)
     {

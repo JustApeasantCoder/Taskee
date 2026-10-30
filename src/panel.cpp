@@ -34,6 +34,7 @@
 #include "layout_policy.h"
 #include "history_tooltip.h"
 #include "session_io.h"
+#include "reading_presentation.h"
 
 namespace x = winrt::Windows::UI::Xaml;
 namespace c = x::Controls;
@@ -176,6 +177,7 @@ struct Reservation {
     ULONGLONG lastTick{},lastSequence{},lastSlowLog{};
     std::wstring hiddenReason;
     bool visible{};
+    bool stale{};
     taskee::LayoutValidation validation;
     taskee::BindingTicket binding{};
     std::vector<InstanceHandle> controls;
@@ -315,7 +317,7 @@ static x::Media::SolidColorBrush Brush(winrt::hstring const& hex) {
 static double Bounded(j::JsonObject const& object,wchar_t const* name,double fallback,double min,double max) {
     double value=object.GetNamedNumber(name,fallback);return std::isfinite(value)?std::clamp(value,min,max):fallback;
 }
-static void UpdatePanel(std::shared_ptr<Reservation> const& state,j::JsonObject const& snapshot) {
+static void UpdatePanel(std::shared_ptr<Reservation> const& state,j::JsonObject const& snapshot,bool stale=false) {
     auto appearance=snapshot.GetNamedObject(L"appearance");
     auto columns=snapshot.GetNamedArray(L"columns");
     if(columns.Size()>32) throw winrt::hresult_invalid_argument();
@@ -355,19 +357,17 @@ static void UpdatePanel(std::shared_ptr<Reservation> const& state,j::JsonObject 
         auto entries=columns.GetObjectAt(i).GetNamedArray(L"items");double widest=0;
         for(uint32_t k=0;k<entries.Size();k++) {
             auto item=entries.GetObjectAt(k);auto text=state->texts.at(n);auto& tip=state->historyTips.at(n++);auto label=item.GetNamedString(L"label",L"");
-            std::wstring content=std::wstring(label)+(label.empty()?L"":L"  ")+std::wstring(item.GetNamedString(L"value",L"—"));
-            text.Text(content);text.Foreground(Brush(item.GetNamedString(L"color",L"#D8E3EF")));
-            if(tooltips) {
-                if(!tip) tip=taskee::HistoryTooltip::Create(text,Log);
-                tip->Update(item);
-            }
-            else {if(tip) tip->Close();tip=nullptr;c::ToolTipService::SetToolTip(text,nullptr);}
+            taskee::PresentReading(text,tip,item,tooltips,stale,Log);
+            text.Foreground(Brush(stale?winrt::hstring(L"#98A4B9"):item.GetNamedString(L"color",L"#D8E3EF")));
             text.Measure({10000,100});widest=std::max(widest,static_cast<double>(text.DesiredSize().Width));
             if(fixed) {
                 auto actual=text.Text();text.Text(std::wstring(label)+(label.empty()?L"":L"  ")+std::wstring(item.GetNamedString(L"widthHint",L"999.9 MB/s")));text.Measure({10000,100});widest=std::max(widest,static_cast<double>(text.DesiredSize().Width));text.Text(actual);
             }
         }
-        if(fixed && !rebuild && std::isfinite(state->columns[i].Width())) widest=std::max(widest,state->columns[i].Width());
+        if(!rebuild && std::isfinite(state->columns[i].Width())) {
+            if(stale) widest=state->columns[i].Width();
+            else if(fixed) widest=std::max(widest,state->columns[i].Width());
+        }
         state->columns[i].Width(std::ceil(widest));
     }
     panel.Height(std::min(44.0,state->frame.ActualHeight()-4));
@@ -413,10 +413,10 @@ static void Sample(std::shared_ptr<Reservation> const& state) {
     auto timestamp=cached->timestamp;
     FILETIME ft{};GetSystemTimeAsFileTime(&ft);ULARGE_INTEGER value;value.LowPart=ft.dwLowDateTime;value.HighPart=ft.dwHighDateTime;
     ULONGLONG unixMs=value.QuadPart/10000-11644473600000ULL;
-    if(unixMs>timestamp+5000 || timestamp>unixMs+5000) {
-        if(state->hiddenReason!=L"stale app snapshot") Log(L"SNAPSHOT_STALE hwnd="+std::to_wstring(reinterpret_cast<uintptr_t>(state->window))+L" ageMs="+std::to_wstring(static_cast<LONGLONG>(unixMs)-static_cast<LONGLONG>(timestamp))+L" readError="+cached->error);
-        Restore(state,L"stale app snapshot");WriteStatus(L"App data is stale · spacing restored",state->window);return;
-    }
+    bool stale=unixMs>timestamp+5000 || timestamp>unixMs+5000;
+    bool freshnessChanged=stale!=state->stale;
+    if(freshnessChanged) Log((stale?L"SNAPSHOT_STALE hwnd=":L"SNAPSHOT_FRESH hwnd=")+std::to_wstring(reinterpret_cast<uintptr_t>(state->window))+L" ageMs="+std::to_wstring(static_cast<LONGLONG>(unixMs)-static_cast<LONGLONG>(timestamp))+L" action="+(stale?L"show-unavailable":L"resume-readings"));
+    state->stale=stale;
     unsigned number=MonitorNumber(state->window);
     if(!snapshot.GetNamedBoolean(L"enabled",false) || snapshot.GetNamedArray(L"columns").Size()==0 ||
         !taskee::MonitorSelected(number,snapshot.GetNamedBoolean(L"secondMonitor",false),snapshot.GetNamedBoolean(L"thirdMonitor",false))) {
@@ -437,9 +437,9 @@ static void Sample(std::shared_ptr<Reservation> const& state) {
     }
     // A cached snapshot needs no repeated text measurement or tooltip rebuild.
     // Geometry still follows tray changes on every UI tick.
-    if(!state->attached || state->lastSequence!=cached->sequence ||
+    if(!state->attached || state->lastSequence!=cached->sequence || freshnessChanged ||
         std::abs(state->panel.Margin().Left-(state->expectedSlotRight-state->width))>.5) {
-        UpdatePanel(state,snapshot);state->lastSequence=cached->sequence;
+        UpdatePanel(state,snapshot,stale);state->lastSequence=cached->sequence;
     }
     if(!state->attached) return;
     auto slot = state->weather?Bounds(state->weather,state->frame):f::Rect{};
@@ -482,6 +482,7 @@ static void Sample(std::shared_ptr<Reservation> const& state) {
     state->panel.Opacity(good ? state->opacity : 0.0);
     state->panel.IsHitTestVisible(good);
     std::wstring status=good?L"Connected · native taskbar space reserved":L"Waiting for taskbar layout";
+    if(good && stale) status=L"Connected · waiting for fresh readings";
     status+=L"\nWidth="+std::to_wstring(state->width)+L" DIP; overlaps="+std::to_wstring(overlaps)+L"; weatherOverlap="+std::to_wstring(weatherOverlap)+L"; trayOverlap="+std::to_wstring(trayOverlap);
     WriteStatus(status,state->window);
     if (state->tick++%40 == 0) Log(L"SAMPLE slot "+Describe(slot)+L" stats "+Describe(stats)+

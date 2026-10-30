@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include "history_tooltip.h"
+#include "reading_presentation.h"
 
 static void Check(bool passed,char const* description) {
     if(!passed) throw std::runtime_error(description);
@@ -111,8 +112,17 @@ int main() {
             "Null time ticks fall back to the original linear axis safely");
         item.SetNamedValue(L"history",taskee::hj::JsonValue::CreateNullValue());item.SetNamedValue(L"tooltip",taskee::hj::JsonValue::CreateStringValue(L"Legacy reading"));tooltip->Render();
         Check(tooltip->content.Children().Size()==1&&tooltip->content.Children().GetAt(0).as<taskee::hc::TextBlock>().Text()==L"Legacy reading","Explicit null history payloads fall back to the legacy tooltip safely");
+        auto retained=target;auto root=source.Content();target.Width(120);
+        item.SetNamedValue(L"label",taskee::hj::JsonValue::CreateStringValue(L"CPU"));
+        item.SetNamedValue(L"value",taskee::hj::JsonValue::CreateStringValue(L"61%"));
+        tooltip->tip.IsOpen(true);
+        taskee::PresentReading(target,tooltip,item,true,true);
+        Check(target==retained && source.Content()==root && target.Width()==120 && target.Text()==L"CPU  —" && !tooltip,"Stale readings retain the same target and width, show dashes and discard old hover graphs");
+        Check(winrt::unbox_value<winrt::hstring>(taskee::hc::ToolTipService::GetToolTip(target))==L"Waiting for fresh readings","Stale readings explain their unavailable state");
+        taskee::PresentReading(target,tooltip,item,true,false);
+        Check(target==retained && target.Text()==L"CPU  61%" && tooltip && taskee::hc::ToolTipService::GetToolTip(target)==tooltip->tip,"Fresh readings resume in place with a newly owned tooltip");
         taskee::hc::ToolTipService::SetToolTip(target,nullptr);tooltip.reset();source.Close();DestroyWindow(window);manager.Close();
-        printf("16 native history checks passed.\n");return 0;
+        printf("19 native history checks passed.\n");return 0;
     } catch(winrt::hresult_error const& error) {
         fwprintf(stderr,L"Native history checks failed: 0x%08X %s\n",static_cast<unsigned>(error.code().value),error.message().c_str());return 1;
     } catch(std::exception const& error) {fprintf(stderr,"Native history checks failed: %s\n",error.what());return 1;}

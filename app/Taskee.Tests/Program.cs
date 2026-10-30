@@ -102,4 +102,5 @@ try {
     Check(ConfigStore.Open(path).Configuration.Items[0].Label=="Shared-reader setting","Settings reads can coexist with atomic replacement");
 } finally {Directory.Delete(settingsDirectory,true);}
 HistoryGraphChecks.Run(Check);
+LiveChannelChecks.Run(Check);
 Console.WriteLine($"{tests} checks passed.");
