@@ -163,6 +163,11 @@ struct Reservation {
     x::FrameworkElement repeater{nullptr};
     x::FrameworkElement tray{nullptr};
     x::FrameworkElement frame{nullptr};
+    // The element whose margin reserves the stats region: the whole repeater
+    // (right margin) when the tray sits outside it, or the repeater item that
+    // hosts the tray (left margin) on builds that place the tray inside it.
+    x::FrameworkElement spacer{nullptr};
+    bool spacerOnLeft{};
     c::Grid grid{nullptr};
     c::Border panel{nullptr};
     x::DispatcherTimer timer{nullptr};
@@ -239,6 +244,25 @@ static f::Rect Bounds(x::FrameworkElement const& item, x::FrameworkElement const
 static std::wstring Describe(f::Rect const& rect) {
     return L"x="+std::to_wstring(rect.X)+L" w="+std::to_wstring(rect.Width);
 }
+static x::Thickness Reserved(x::Thickness margin,bool left,double amount) {
+    if(left) margin.Left+=amount; else margin.Right+=amount;
+    return margin;
+}
+static double ReservedAmount(x::Thickness const& margin,x::Thickness const& original,bool left) {
+    return left?margin.Left-original.Left:margin.Right-original.Right;
+}
+// Newer Windows 11 builds host the system tray as the repeater's last item.
+// Shrinking the repeater then moves the tray too, so the reservation must be
+// made on that item instead, between Weather and the tray.
+static x::FrameworkElement RepeaterItemFor(x::FrameworkElement const& element,x::FrameworkElement const& repeater) {
+    x::DependencyObject current=element;
+    while(current) {
+        auto parent=x::Media::VisualTreeHelper::GetParent(current);
+        if(parent && parent==repeater) return current.try_as<x::FrameworkElement>();
+        current=parent;
+    }
+    return nullptr;
+}
 static bool IsTaskbar(HWND window) {
     DWORD pid{};GetWindowThreadProcessId(window,&pid);
     wchar_t name[64]{};GetClassNameW(window,name,ARRAYSIZE(name));
@@ -288,12 +312,12 @@ static void Restore(std::shared_ptr<Reservation> const& state,std::wstring const
     try {
         uint32_t index{};
         if (state->grid.Children().IndexOf(state->panel, index)) state->grid.Children().RemoveAt(index);
-    } catch(...) {Log(L"Old panel could not be removed; restoring the repeater independently");}
-    state->repeater.Margin(state->originalMargin);
+    } catch(...) {Log(L"Old panel could not be removed; restoring the reserved margin independently");}
+    state->spacer.Margin(state->originalMargin);
     state->attached = false;
     state->stableSince=0;
     state->validation.Reset();
-    auto margin=state->repeater.Margin();
+    auto margin=state->spacer.Margin();
     bool exact=margin.Left==state->originalMargin.Left && margin.Right==state->originalMargin.Right && margin.Top==state->originalMargin.Top && margin.Bottom==state->originalMargin.Bottom;
     Log(L"RESTORED exactMargin="+std::to_wstring(exact)+L" reason="+reason);
 }
@@ -306,7 +330,7 @@ static void Detach(std::shared_ptr<Reservation> const& state,std::wstring const&
     if(state->timer) {try {state->timer.Stop();state->timer.Tick(state->tickToken);} catch(...) { }}
     state->snapshot.reset();
     state->texts.clear();state->historyTips.clear();state->columns.clear();state->panel=nullptr;state->weather=nullptr;
-    state->repeater=nullptr;state->tray=nullptr;state->frame=nullptr;state->grid=nullptr;state->timer=nullptr;
+    state->repeater=nullptr;state->spacer=nullptr;state->tray=nullptr;state->frame=nullptr;state->grid=nullptr;state->timer=nullptr;
 }
 static x::Media::SolidColorBrush Brush(winrt::hstring const& hex) {
     std::wstring text(hex); if(text.size()!=7 && text.size()!=9) text=L"#D8E3EF";
@@ -379,7 +403,7 @@ static void UpdatePanel(std::shared_ptr<Reservation> const& state,j::JsonObject 
     if(rebuild||std::abs(width-state->width)>1 || !state->attached || std::abs(panel.Margin().Left-(state->expectedSlotRight-width))>.5) {
         state->width=width;panel.Width(width);panel.Margin({state->expectedSlotRight-width,0,0,0});
         x::Media::RectangleGeometry clip;clip.Rect({0,0,static_cast<float>(width),static_cast<float>(panel.Height())});panel.Clip(clip);
-        auto margin=state->originalMargin;margin.Right+=width+8;state->repeater.Margin(margin);
+        state->spacer.Margin(Reserved(state->originalMargin,state->spacerOnLeft,width+8));
         if(!state->attached) {state->grid.Children().Append(panel);state->attached=true;}
         panel.Opacity(0);
         Hidden(state,L"layout settling");
@@ -468,7 +492,7 @@ static void Sample(std::shared_ptr<Reservation> const& state) {
     }
     bool weatherOverlap=slot.Width>0 && slot.X<stats.X+stats.Width-1 && slot.X+slot.Width>stats.X+1;
     bool outside=stats.X<0 || stats.X+stats.Width>state->expectedSlotRight+1;
-    bool held=std::abs(state->repeater.Margin().Right-state->originalMargin.Right-state->width-8)<0.1;
+    bool held=std::abs(ReservedAmount(state->spacer.Margin(),state->originalMargin,state->spacerOnLeft)-state->width-8)<0.1;
     auto tray=Bounds(state->tray,state->frame);
     bool trayOverlap=stats.X+stats.Width>tray.X+1;
     bool good=!overlaps && !weatherOverlap && !outside && held && !trayOverlap;
@@ -491,7 +515,7 @@ static void Sample(std::shared_ptr<Reservation> const& state) {
         L" reservationHeld="+std::to_wstring(held)+L" repeaterWidth="+std::to_wstring(state->repeater.ActualWidth())+
         L" tray "+Describe(tray)+L" trayOverlap="+std::to_wstring(trayOverlap)+L" overflowControls="+std::to_wstring(overflowButtons));
     if (state->validation.Observe(good,GetTickCount64())) {
-        Log(L"VALIDATION_FAIL slot "+Describe(slot)+L" stats "+Describe(stats)+L" expectedRight="+std::to_wstring(state->expectedSlotRight)+L" appOverlaps="+std::to_wstring(overlaps)+L" weatherOverlap="+std::to_wstring(weatherOverlap)+L" outside="+std::to_wstring(outside)+L" held="+std::to_wstring(held)+L" trayOverlap="+std::to_wstring(trayOverlap)+L" margin="+std::to_wstring(state->repeater.Margin().Right));
+        Log(L"VALIDATION_FAIL slot "+Describe(slot)+L" stats "+Describe(stats)+L" expectedRight="+std::to_wstring(state->expectedSlotRight)+L" appOverlaps="+std::to_wstring(overlaps)+L" weatherOverlap="+std::to_wstring(weatherOverlap)+L" outside="+std::to_wstring(outside)+L" held="+std::to_wstring(held)+L" trayOverlap="+std::to_wstring(trayOverlap)+L" reserved="+std::to_wstring(ReservedAmount(state->spacer.Margin(),state->originalMargin,state->spacerOnLeft)));
         Log(L"FAILED reservation validation; restoring immediately");
         Restore(state,L"reservation validation failed");
         state->failed=true;WriteStatus(L"Windows did not honor the reservation · spacing restored. Toggle the display off and on to retry.",state->window);
@@ -523,11 +547,16 @@ static bool Attach(x::FrameworkElement const& frame,HWND window,taskee::BindingT
     state->controls.push_back(watcher->HandleOf(repeater));
     state->controls.push_back(watcher->HandleOf(trayElement));
     if(weather) state->controls.push_back(watcher->HandleOf(weather));
-    state->originalMargin=repeater.Margin();
+    if(auto trayItem=RepeaterItemFor(trayElement,repeater)) {
+        state->spacer=trayItem;state->spacerOnLeft=true;
+        state->controls.push_back(watcher->HandleOf(trayItem));
+    } else state->spacer=repeater;
+    state->originalMargin=state->spacer.Margin();
     auto before=weather?Bounds(weather,frame):f::Rect{};
     state->expectedSlotRight=before.Width>0?before.X+before.Width:Bounds(trayElement,frame).X-12;
     Log(L"BEFORE weather "+Describe(before)+L" repeaterWidth="+std::to_wstring(repeater.ActualWidth())+
-        L" marginRight="+std::to_wstring(state->originalMargin.Right));
+        L" reserve="+(state->spacerOnLeft?L"tray-item-left":L"repeater-right")+
+        L" originalMargin="+std::to_wstring(state->spacerOnLeft?state->originalMargin.Left:state->originalMargin.Right));
     c::Border panel; panel.Name(L"TaskeeTaskbarPanel");panel.Height(44);
     panel.IsHitTestVisible(false);
     x::Automation::AutomationProperties::SetName(panel,L"Taskee stats · double-click to open options");
