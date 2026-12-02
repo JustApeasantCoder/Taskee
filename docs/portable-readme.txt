@@ -1,4 +1,4 @@
-Taskee 0.1.5
+Taskee 0.1.6
 
 Run Taskee.exe. Keep the whole folder together in a writable location.
 Taskee reserves native taskbar space beside Windows Weather or the clock.
