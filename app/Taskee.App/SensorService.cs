@@ -10,7 +10,7 @@ internal sealed class SensorService : IDisposable
     private string options=JsonSerializer.Serialize(new SensorOptions(),WireJson);
     public event Action<SensorFrame>? Frame;
     public event Action<string>? Status;
-    public void Configure(int refreshMs,bool afterburner)=>Volatile.Write(ref options,JsonSerializer.Serialize(new SensorOptions(refreshMs,afterburner).Validated(),WireJson));
+    public void Configure(AppConfig config)=>Volatile.Write(ref options,JsonSerializer.Serialize(new SensorOptions(config.RefreshMs,config.AfterburnerBridge,config.StorageSensors,config.ControllerSensors).Validated(),WireJson));
     public void Start(bool elevated=false)
     {
         Stop();

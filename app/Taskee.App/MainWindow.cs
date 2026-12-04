@@ -35,7 +35,9 @@ public sealed class MainWindow : Window
     private readonly Dictionary<string,Button> navigation=[];
     private ListBox? cards;
     private StackPanel? editor;
-    private TextBlock? inventoryStatus;
+    private TextBlock? inventoryStatus,accessStatus;
+    private Button? accessButton;
+    private bool installing;
     private ListView? inventory;
     private string page="Taskbar",deviceSignature="";
     private bool exiting,updating,testing;
@@ -70,7 +72,7 @@ public sealed class MainWindow : Window
         saveTimer.Interval=TimeSpan.FromMilliseconds(450);saveTimer.Tick+=(s,e)=>Save();
         sensors.Frame+=value=>Dispatcher.BeginInvoke(()=>OnFrame(value));
         sensors.Status+=value=>Dispatcher.BeginInvoke(()=>sensorStatus.Text=value);
-        sensors.Configure(config.RefreshMs,config.AfterburnerBridge);
+        sensors.Configure(config);
         if(!testing) { if(!temporary&&settings.IsNew) {autosave.Changed(Environment.TickCount64);saveTimer.Start();}sensors.Start(); }
         timer.Interval=TimeSpan.FromMilliseconds(500);timer.Tick+=async(s,e)=>await Tick();timer.Start();
     }
@@ -111,7 +113,7 @@ public sealed class MainWindow : Window
 
     private void ShowPage(string name)
     {
-        page=name;pageTitle.Text=name;cards=null;editor=null;inventory=null;inventoryStatus=null;readingInfo=null;cardValues.Clear();
+        page=name;pageTitle.Text=name;cards=null;editor=null;inventory=null;inventoryStatus=null;accessStatus=null;accessButton=null;readingInfo=null;cardValues.Clear();
         foreach(var pair in navigation) { pair.Value.Background=B(pair.Key==name?"#243B37":"#141A25");pair.Value.BorderBrush=B(pair.Key==name?"#416B60":"#141A25"); }
         pageHost.Content=name switch { "Appearance"=>AppearancePage(),"Sensors"=>SensorsPage(),"General"=>GeneralPage(),_=>TaskbarPage() };
     }
@@ -150,15 +152,16 @@ public sealed class MainWindow : Window
         readingInfo=Text("Waiting for sensors",11,"#8EA59E",new Thickness(0,10,0,0));editor.Children.Add(readingInfo);
         var basic=Section(editor,"Reading");Field(basic,"Metric",Combo(Catalog.Metrics,stat,nameof(stat.Metric)));
         Field(basic,"Label",Box(stat,nameof(stat.Label),24));basic.Children.Add(Check("Show this card",stat,nameof(stat.Enabled)));basic.Children.Add(Check("Stack below the previous card",stat,nameof(stat.StackWithPrevious)));
-        if(stat.Metric=="cpu.temp") Field(basic,"Temperature source",Combo(Catalog.CpuSources,stat,nameof(stat.CpuSource)));
+        var sources=Catalog.Sources(stat.Metric);
+        if(sources.Count>1) Field(basic,stat.Metric.EndsWith(".temp")?"Temperature source":"Source",Combo(sources,stat,nameof(stat.Source)));
         if(stat.Metric.StartsWith("network")) {
             var choices=new List<Choice> { new("auto","Automatic · connected physical adapter") };choices.AddRange(frame.Adapters.Select(a=>new Choice(a.Id,a.Name+(a.Up?"":" (disconnected)"))));Field(basic,"Network adapter",Combo(choices,stat,nameof(stat.Device)));
         } else if(stat.Metric.StartsWith("gpu")||stat.Metric is "cpu.temp" or "cpu.power") {
             var choices=new List<Choice> { new("auto",stat.Metric.StartsWith("gpu")?"Automatic · prefer discrete GPU":"Automatic") };choices.AddRange(frame.Devices.Where(d=>d.Group==(stat.Metric.StartsWith("gpu")?"GPU":"CPU")).Select(d=>new Choice(d.Id,d.Name)));Field(basic,"Device",Combo(choices,stat,nameof(stat.Device)));
         }
-        if(stat.Metric=="sensor"||(stat.Metric=="cpu.temp"&&stat.CpuSource=="sensor")) {
+        if(Catalog.UsesSpecificSensor(stat)) {
             var choices=MetricResolver.SensorChoices(stat,frame).Select(s=>new Choice(s.Id,s.DeviceName+" · "+s.Name+" · "+s.Source)).ToList();
-            choices.Insert(0,new("",stat.Metric=="cpu.temp"?"Choose a CPU temperature sensor":"Choose a hardware sensor"));
+            choices.Insert(0,new("",MetricResolver.ChoosePrompt(stat.Metric)));
             if(stat.Sensor.Length>0&&!choices.Any(c=>c.Id==stat.Sensor)) choices.Add(new(stat.Sensor,"Unavailable sensor · choose another"));
             Field(basic,"Sensor",Combo(choices,stat,nameof(stat.Sensor)));
         }
@@ -194,11 +197,34 @@ public sealed class MainWindow : Window
     {
         var root=new Grid();root.RowDefinitions.Add(new() { Height=GridLength.Auto });root.RowDefinitions.Add(new());var top=new StackPanel();
         inventoryStatus=Text(frame.Status,12,"#98A4B9",new Thickness(0,7,0,10));inventoryStatus.TextWrapping=TextWrapping.Wrap;inventoryStatus.Visibility=frame.Sensors.Count==0?Visibility.Visible:Visibility.Collapsed;top.Children.Add(inventoryStatus);
-        var controls=new WrapPanel();controls.Children.Add(Button("Restart sensor helper",()=>sensors.Start()));var admin=Button("Enable elevated CPU access",()=>{ if(!frame.DriverInstalled) { MessageBox.Show("Direct CPU access requires the PawnIO driver. Your existing Afterburner readings can be used without it. Install PawnIO yourself if you want direct package and core sensors, then use this button.","CPU sensor access",MessageBoxButton.OK,MessageBoxImage.Information);return; }sensors.Start(true); });admin.Margin=new Thickness(8,0,0,0);controls.Children.Add(admin);var website=Button("PawnIO information ↗",()=>Process.Start(new ProcessStartInfo("https://pawnio.eu/") { UseShellExecute=true }));website.Margin=new Thickness(8,0,0,0);controls.Children.Add(website);top.Children.Add(controls);
+        var controls=new WrapPanel();controls.Children.Add(Button("Restart sensor helper",()=>sensors.Start()));
+        accessButton=Button(AccessLabel(),CpuAccess,"Install PawnIO or start the sensor helper with administrator access");accessButton.Margin=new Thickness(8,0,0,0);accessButton.IsEnabled=!installing;controls.Children.Add(accessButton);
+        var website=Button("PawnIO information ↗",()=>Process.Start(new ProcessStartInfo(PawnIo.Website) { UseShellExecute=true }));website.Margin=new Thickness(8,0,0,0);controls.Children.Add(website);top.Children.Add(controls);
+        accessStatus=Text("",11,"#8EA59E",new Thickness(0,8,0,0));accessStatus.Visibility=Visibility.Collapsed;top.Children.Add(accessStatus);
         top.Children.Add(Check("Read existing MSI Afterburner sensors",config,nameof(config.AfterburnerBridge)));
+        var storage=Check("Read disk sensors (SMART reads can wake a sleeping hard disk)",config,nameof(config.StorageSensors));storage.Margin=new Thickness(0,6,0,0);top.Children.Add(storage);
+        var controllers=Check("Read USB and serial fan controllers (probes every serial port)",config,nameof(config.ControllerSensors));controllers.Margin=new Thickness(0,6,0,0);top.Children.Add(controllers);
         top.Margin=new Thickness(0,0,0,14);root.Children.Add(top);
         inventory=new ListView { Background=B("#141A25"),Foreground=B("#ECF0F8"),BorderBrush=B("#2C3547") };
         var view=new GridView();view.Columns.Add(new() { Header="Device",DisplayMemberBinding=new Binding("DeviceName"),Width=200 });view.Columns.Add(new() { Header="Sensor",DisplayMemberBinding=new Binding("Name"),Width=180 });view.Columns.Add(new() { Header="Value",DisplayMemberBinding=new Binding("Display"),Width=100 });view.Columns.Add(new() { Header="Provider",DisplayMemberBinding=new Binding("Source"),Width=150 });inventory.View=view;Grid.SetRow(inventory,1);root.Children.Add(inventory);UpdateInventory();return root;
+    }
+    private string AccessLabel()=>!PawnIo.Installed?"Install PawnIO…":frame.Elevated?"Restart elevated CPU access":"Enable elevated CPU access";
+    private void ShowAccessStatus(string text) {if(accessStatus==null) return;accessStatus.Text=text;accessStatus.Visibility=text.Length>0?Visibility.Visible:Visibility.Collapsed;}
+    private async void CpuAccess()
+    {
+        if(PawnIo.Installed) {sensors.Start(true);return;}
+        if(installing) return;
+        if(MessageBox.Show(this,"Taskee reads CPU temperatures and CPU power through the PawnIO driver.\n\nTaskee will download the official PawnIO installer from GitHub (namazso/PawnIO.Setup), check its digital signature and then start it. Windows will ask for administrator permission. The installer adds a kernel driver to this computer.\n\nDownload and start the PawnIO installer?","Install PawnIO",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes) return;
+        installing=true;if(accessButton!=null) accessButton.IsEnabled=false;
+        try {
+            string result=await PawnIo.Install(ShowAccessStatus,signer=>MessageBox.Show(this,$"The installer is signed by \"{signer}\".\n\nStart the PawnIO installer?","Install PawnIO",MessageBoxButton.YesNo,MessageBoxImage.Question)==MessageBoxResult.Yes);
+            ShowAccessStatus(result);
+            if(PawnIo.Installed) {
+                bool elevate=MessageBox.Show(this,"PawnIO is installed.\n\nStart the sensor helper with administrator access now? Windows will ask for permission.","CPU sensor access",MessageBoxButton.YesNo,MessageBoxImage.Question)==MessageBoxResult.Yes;
+                sensors.Start(elevate);
+            }
+        } catch(Exception ex) {Program.Log("PawnIO install: "+ex.Message);ShowAccessStatus("PawnIO installation failed: "+ex.Message);}
+        finally {installing=false;if(accessButton!=null) {accessButton.IsEnabled=true;accessButton.Content=AccessLabel();}}
     }
     private UIElement GeneralPage()
     {
@@ -217,12 +243,12 @@ public sealed class MainWindow : Window
     }
     private void Changed(object? sender,PropertyChangedEventArgs e)
     {
-        if(sender==config && e.PropertyName is nameof(AppConfig.RefreshMs) or nameof(AppConfig.AfterburnerBridge)) sensors.Configure(config.RefreshMs,config.AfterburnerBridge);
+        if(sender==config && e.PropertyName is nameof(AppConfig.RefreshMs) or nameof(AppConfig.AfterburnerBridge) or nameof(AppConfig.StorageSensors) or nameof(AppConfig.ControllerSensors)) sensors.Configure(config);
         autosave.Changed(Environment.TickCount64);saveStatus.Text=autosave.Status;saveTimer.Stop();if(settings.CanSave) saveTimer.Start();
         if(sender is StatConfig stat) {
-            if(e.PropertyName==nameof(StatConfig.Metric)) { stat.Device="auto";stat.Sensor="";stat.Unit="auto";stat.Label=Catalog.Label(stat.Metric); }
+            if(e.PropertyName==nameof(StatConfig.Metric)) { stat.Device="auto";stat.Sensor="";stat.Source="auto";stat.Unit="auto";stat.Label=Catalog.Label(stat.Metric); }
             if(e.PropertyName==nameof(StatConfig.Sensor)) stat.Unit="auto";
-            if(e.PropertyName is nameof(StatConfig.Metric) or nameof(StatConfig.Sensor) or nameof(StatConfig.Device) or nameof(StatConfig.CpuSource) or nameof(StatConfig.Reading) or nameof(StatConfig.Alerts)) Dispatcher.BeginInvoke(()=>{ if(Selected==stat) BuildEditor(); });
+            if(e.PropertyName is nameof(StatConfig.Metric) or nameof(StatConfig.Sensor) or nameof(StatConfig.Device) or nameof(StatConfig.Source) or nameof(StatConfig.Reading) or nameof(StatConfig.Alerts)) Dispatcher.BeginInvoke(()=>{ if(Selected==stat) BuildEditor(); });
             if(e.PropertyName is nameof(StatConfig.Enabled) or nameof(StatConfig.StackWithPrevious) or nameof(StatConfig.Metric)) Dispatcher.BeginInvoke(()=>RefreshCards(stat.Id));
         }
     }
@@ -309,6 +335,7 @@ public sealed class MainWindow : Window
         if(inventory==null) return;
         inventory.ItemsSource=frame.Sensors.Where(s=>s.Unit.Length>0).Select(s=>new {s.DeviceName,s.Name,s.Source,Display=s.Value.HasValue?s.Value.Value.ToString("0.##")+" "+s.Unit:"—"}).ToList();
         if(inventoryStatus!=null) {inventoryStatus.Text=frame.Status;inventoryStatus.Visibility=frame.Sensors.Count==0?Visibility.Visible:Visibility.Collapsed;}
+        if(accessButton!=null&&!installing) accessButton.Content=AccessLabel();
     }
     private void CheckNotifications(PanelSnapshot panel)
     {
@@ -328,7 +355,7 @@ public sealed class MainWindow : Window
     private void Export() { var dialog=new SaveFileDialog { Title="Export Taskee profile",Filter="Taskee profile (*.json)|*.json",FileName="Taskee-profile.json" };if(dialog.ShowDialog(this)==true) try {ConfigStore.Validate(config);File.WriteAllText(dialog.FileName,JsonSerializer.Serialize(config,ConfigStore.Json));saveStatus.Text="Profile exported";}catch(Exception ex) {MessageBox.Show(ex.Message,"Export profile");} }
     private void Import() { var dialog=new OpenFileDialog { Title="Import Taskee profile",Filter="Taskee profile (*.json)|*.json" };if(dialog.ShowDialog(this)!=true) return;try {if(new FileInfo(dialog.FileName).Length>1_000_000) throw new InvalidDataException("Profile is too large.");var imported=JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(dialog.FileName),ConfigStore.Json)??throw new InvalidDataException("Empty profile");ConfigStore.Validate(imported);ReplaceConfiguration(imported);}catch(Exception ex) {MessageBox.Show(ex.Message,"Import profile",MessageBoxButton.OK,MessageBoxImage.Warning);} }
     private void Defaults() { if(MessageBox.Show("Replace your cards and appearance with the default layout?","Restore defaults",MessageBoxButton.YesNo,MessageBoxImage.Question)==MessageBoxResult.Yes) ReplaceConfiguration(AppConfig.Default()); }
-    private void ReplaceConfiguration(AppConfig imported) { config.Items.Clear();foreach(var item in imported.Items) config.Items.Add(item);foreach(var property in typeof(AppearanceConfig).GetProperties().Where(p=>p.CanWrite)) property.SetValue(config.Appearance,property.GetValue(imported.Appearance));config.RefreshMs=imported.RefreshMs;config.AfterburnerBridge=imported.AfterburnerBridge;config.Notifications=imported.Notifications;config.TaskbarEnabled=imported.TaskbarEnabled;config.SecondMonitor=imported.SecondMonitor;config.ThirdMonitor=imported.ThirdMonitor;config.CloseToTray=imported.CloseToTray;config.Paused=imported.Paused;engine.Reset();ShowPage(page); }
+    private void ReplaceConfiguration(AppConfig imported) { config.Items.Clear();foreach(var item in imported.Items) config.Items.Add(item);foreach(var property in typeof(AppearanceConfig).GetProperties().Where(p=>p.CanWrite)) property.SetValue(config.Appearance,property.GetValue(imported.Appearance));config.RefreshMs=imported.RefreshMs;config.AfterburnerBridge=imported.AfterburnerBridge;config.StorageSensors=imported.StorageSensors;config.ControllerSensors=imported.ControllerSensors;config.Notifications=imported.Notifications;config.TaskbarEnabled=imported.TaskbarEnabled;config.SecondMonitor=imported.SecondMonitor;config.ThirdMonitor=imported.ThirdMonitor;config.CloseToTray=imported.CloseToTray;config.Paused=imported.Paused;engine.Reset();ShowPage(page); }
     private static bool StartupEnabled() {using var run=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");return run?.GetValue("Taskee")!=null;}
     private void SetStartup(bool enable) {try {using var run=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");if(enable) run.SetValue("Taskee","\""+Environment.ProcessPath+"\" --tray");else run.DeleteValue("Taskee",false);}catch(Exception ex) {MessageBox.Show(ex.Message,"Startup");}}
     private void Exit()=>Exit(0);

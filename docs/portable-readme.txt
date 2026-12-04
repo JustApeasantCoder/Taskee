@@ -28,11 +28,13 @@ Closing the options window keeps monitoring active in the tray by default.
 Use Exit Taskee or the tray's Exit action to stop monitoring and restore spacing.
 Running Taskee.exe --exit also closes the running instance.
 
-GPU sensors come from Libre Hardware Monitor. CPU readings can come from an
-existing MSI Afterburner monitor. Direct CPU package and individual core sensors
-require the PawnIO driver and elevated access to the separate sensor helper.
-The Sensors page explains access and provides a link to https://pawnio.eu/.
-No driver is installed automatically. Missing or stale readings show a dash.
+GPU sensors come from Libre Hardware Monitor, with Windows GPU readings as a
+fallback. CPU readings can come from an existing MSI Afterburner monitor. Direct
+CPU package and individual core sensors require the PawnIO driver and elevated
+access to the separate sensor helper. The Sensors page can download and start
+the official PawnIO installer after you confirm it, and links to
+https://pawnio.eu/. No driver is installed automatically. Missing or stale
+readings show a dash.
 Automatic CPU temperature uses a package sensor when available, then the highest
 reported core, then a provider's general CPU temperature. Explicit package mode
 never substitutes a general or core reading.

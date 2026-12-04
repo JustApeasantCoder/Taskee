@@ -17,6 +17,6 @@ The following unmodified NuGet libraries are included. Corresponding source is a
 
 HidSharp's full notice is `third_party/HidSharp-LICENSE.txt`, and Mono's is `third_party/Mono-LICENSE.txt`. Portable builds include the .NET runtime, WPF and Windows Forms under MIT and their associated third-party notices in `third_party`.
 
-MSI Afterburner is not included. Its documented monitoring shared-memory format is consumed read-only by independently written code; no MSI SDK source is redistributed. The optional PawnIO driver is not bundled or installed by Taskee.
+MSI Afterburner is not included. Its documented monitoring shared-memory format is consumed read-only by independently written code; no MSI SDK source is redistributed. The optional PawnIO driver is not bundled with Taskee. When the user selects **Install PawnIO…** on the Sensors page and confirms it, Taskee downloads the unmodified official installer from its GitHub releases and starts it.
 
 Research files are excluded from builds and distributions. No GPL Windhawk mod source is incorporated into Taskee.

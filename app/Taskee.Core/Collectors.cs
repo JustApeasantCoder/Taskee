@@ -21,7 +21,21 @@ public sealed class SensorCollector : IDisposable
     private long lastAdapterScan;
     private List<NetworkInterface> adapters = [];
     private string hardwareError = "";
+    private readonly WindowsSensors windows = new();
     public bool AfterburnerEnabled { get; set; } = true;
+    // SMART reads can wake a sleeping hard disk, so disk sensors are optional.
+    public bool StorageEnabled
+    {
+        get => computer.IsStorageEnabled;
+        set { if(computer.IsStorageEnabled != value) try { computer.IsStorageEnabled = value; } catch(Exception ex) { hardwareError = ex.Message; } }
+    }
+
+    // The controller group probes every serial port and FTDI device (Heatmaster, T-Balancer), so it is optional.
+    public bool ControllerEnabled
+    {
+        get => computer.IsControllerEnabled;
+        set { if(computer.IsControllerEnabled != value) try { computer.IsControllerEnabled = value; } catch(Exception ex) { hardwareError = ex.Message; } }
+    }
 
     public SensorCollector()
     {
@@ -33,6 +47,11 @@ public sealed class SensorCollector : IDisposable
         cpuName = processor?.GetValue("ProcessorNameString")?.ToString()?.Trim() ?? "CPU";
         computer.IsCpuEnabled = driverInstalled && elevated;
         computer.IsGpuEnabled = true;
+        // These groups return no sensors when a chip needs PawnIO and it is not available.
+        computer.IsMotherboardEnabled = true;
+        computer.IsMemoryEnabled = true;
+        computer.IsBatteryEnabled = true;
+        computer.IsPsuEnabled = true;
         try { computer.Open(); } catch(Exception ex) { hardwareError = ex.Message; }
         ScanAdapters();
     }
@@ -54,8 +73,9 @@ public sealed class SensorCollector : IDisposable
         frame.Devices.Add(new("cpu", cpuName, "CPU"));
         foreach(var hardware in computer.Hardware) ReadHardware(hardware, frame);
         ReadSystem(frame); ReadNetwork(frame);
+        windows.Read(frame);
         string bridgeStatus = AfterburnerEnabled ? Afterburner.Read(frame, cpuName) : "Afterburner bridge disabled";
-        bool cpuLive = frame.Sensors.Any(s => s.Group == "CPU" && s.Type == "Temperature" && s.Value.HasValue);
+        bool cpuLive = frame.Sensors.Any(s => s.Group == "CPU" && s.Type == "Temperature" && s.Kind != "cpu.acpi" && s.Value.HasValue);
         string access = cpuLive ? "CPU sensors live" : !driverInstalled ? "CPU sensors need PawnIO, or a running Afterburner monitor" : !elevated ? "CPU sensor helper needs administrator access" : "CPU sensors are unavailable";
         frame.Status = access + " · " + bridgeStatus + (hardwareError.Length > 0 ? " · " + hardwareError : "");
         frame.Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -65,8 +85,7 @@ public sealed class SensorCollector : IDisposable
     private void ReadHardware(IHardware hardware, SensorFrame frame)
     {
         try { hardware.Update(); } catch { return; }
-        string group = hardware.HardwareType == HardwareType.Cpu ? "CPU" : hardware.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel ? "GPU" : "Other";
-        string id = group == "CPU" ? "cpu" : hardware.Identifier.ToString();
+        string group = hardware.HardwareType == HardwareType.Cpu ? "CPU" : hardware.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel ? "GPU" : "Other";        string id = group == "CPU" ? "cpu" : hardware.Identifier.ToString();
         if(group != "Other" && !frame.Devices.Any(d => d.Id == id)) frame.Devices.Add(new(id, hardware.Name, group));
         foreach(var sensor in hardware.Sensors) {
             string type = sensor.SensorType.ToString();
@@ -115,7 +134,7 @@ public sealed class SensorCollector : IDisposable
     }
     public static (double? Down,double? Up) CalculateRates(long oldReceived,long oldSent,long received,long sent,double seconds)
         => seconds <= 0 || !double.IsFinite(seconds) || received < oldReceived || sent < oldSent ? (null,null) : ((received-oldReceived)/seconds,(sent-oldSent)/seconds);
-    public void Dispose() { try { computer.Close(); } catch { } }
+    public void Dispose() { windows.Dispose(); try { computer.Close(); } catch { } }
     [DllImport("kernel32.dll")] private static extern bool GetSystemTimes(out ulong idle,out ulong kernel,out ulong user);
     [DllImport("kernel32.dll")] private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
     [StructLayout(LayoutKind.Sequential)] private struct MemoryStatus { public uint Length, Load; public ulong TotalPhysical, AvailablePhysical, TotalPage, AvailablePage, TotalVirtual, AvailableVirtual, AvailableExtended; }

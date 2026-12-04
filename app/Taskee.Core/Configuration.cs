@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace Taskee.Core;
@@ -19,7 +20,7 @@ public class Observable : INotifyPropertyChanged
 
 public sealed class StatConfig : Observable
 {
-    private string id = Guid.NewGuid().ToString("N"), metric = "cpu.temp", label = "CPU", device = "auto", sensor = "", cpuSource = "auto", reading = "current", unit = "auto", color = "#D8E3EF";
+    private string id = Guid.NewGuid().ToString("N"), metric = "cpu.temp", label = "CPU", device = "auto", sensor = "", source = "auto", reading = "current", unit = "auto", color = "#D8E3EF";
     private bool enabled = true, stack, alerts;
     private int window = 30, precision = -1;
     private double warn = 80, critical = 95;
@@ -30,7 +31,8 @@ public sealed class StatConfig : Observable
     public bool StackWithPrevious { get => stack; set => Set(ref stack, value); }
     public string Device { get => device; set => Set(ref device, value); }
     public string Sensor { get => sensor; set => Set(ref sensor, value); }
-    public string CpuSource { get => cpuSource; set => Set(ref cpuSource, value); }
+    // The JSON name stays "cpuSource" so that older profiles keep their CPU temperature mode.
+    [JsonPropertyName("cpuSource")] public string Source { get => source; set => Set(ref source, value); }
     public string Reading { get => reading; set => Set(ref reading, value); }
     public int WindowSeconds { get => window; set => Set(ref window, value); }
     public string Unit { get => unit; set => Set(ref unit, value); }
@@ -72,7 +74,7 @@ public sealed class AppConfig : Observable
     public int SchemaVersion { get; set; } = 1;
     public ObservableCollection<StatConfig> Items { get; set; } = [];
     public AppearanceConfig Appearance { get; set; } = new();
-    private bool taskbar = true, tray = true, notifications, paused, afterburner = true, secondMonitor, thirdMonitor;
+    private bool taskbar = true, tray = true, notifications, paused, afterburner = true, storage, controllers, secondMonitor, thirdMonitor;
     private int interval = 1000;
     public bool TaskbarEnabled { get => taskbar; set => Set(ref taskbar, value); }
     public bool SecondMonitor { get => secondMonitor; set => Set(ref secondMonitor, value); }
@@ -81,6 +83,8 @@ public sealed class AppConfig : Observable
     public bool Notifications { get => notifications; set => Set(ref notifications, value); }
     public bool Paused { get => paused; set => Set(ref paused, value); }
     public bool AfterburnerBridge { get => afterburner; set => Set(ref afterburner, value); }
+    public bool StorageSensors { get => storage; set => Set(ref storage, value); }
+    public bool ControllerSensors { get => controllers; set => Set(ref controllers, value); }
     public int RefreshMs { get => interval; set => Set(ref interval, value); }
     public static AppConfig Default() => new() { Items = [
         new() { Metric="cpu.temp", Label="CPU", Color="#A5B4FC" },
@@ -96,7 +100,12 @@ public sealed record Choice(string Id, string Name) { public override string ToS
 public static class Catalog
 {
     public static readonly Choice[] Metrics = [new("cpu.temp","CPU temperature"), new("cpu.power","CPU power"), new("gpu.temp","GPU temperature"), new("gpu.power","GPU power"), new("network.down","Download speed"), new("network.up","Upload speed"), new("cpu.usage","CPU usage"), new("gpu.usage","GPU usage"), new("memory.percent","Memory usage"), new("memory.used","Memory used"), new("gpu.memory","GPU memory used"), new("sensor","Any hardware sensor")];
-    public static readonly Choice[] CpuSources = [new("auto","Automatic"), new("package","Package temperature"), new("highest","Highest core temperature"), new("average","Average of core sensors"), new("sensor","Specific sensor")];
+    public static readonly Choice[] CpuSources = [new("auto","Automatic"), new("package","Package temperature"), new("highest","Highest core temperature"), new("average","Average of core sensors"), new("approximate","ACPI thermal zone · approximate"), new("sensor","Specific sensor")];
+    public static readonly Choice[] GpuTemperatureSources = [new("auto","Automatic"), new("core","Core temperature"), new("hotspot","Hotspot temperature"), new("memory","Memory temperature"), new("sensor","Specific sensor")];
+    public static readonly Choice[] SensorSources = [new("auto","Automatic"), new("sensor","Specific sensor")];
+    private static readonly Choice[] AutomaticOnly = [new("auto","Automatic")];
+    public static IReadOnlyList<Choice> Sources(string metric) => metric switch { "cpu.temp"=>CpuSources, "gpu.temp"=>GpuTemperatureSources, "cpu.power" or "gpu.power" or "gpu.usage" or "gpu.memory"=>SensorSources, _=>AutomaticOnly };
+    public static bool UsesSpecificSensor(StatConfig item) => item.Metric=="sensor" || (item.Source=="sensor" && Sources(item.Metric).Any(c=>c.Id=="sensor"));
     public static readonly Choice[] Readings = [new("current","Current reading"), new("average","Rolling average"), new("peak","Rolling peak"), new("minimum","Rolling minimum"), new("sessionPeak","Session peak")];
     public static readonly Choice[] Units = [new("auto","Automatic units"),new("c","°C"),new("f","°F"),new("bytes","Auto B/s · decimal"),new("binary","Auto B/s · binary"),new("mbps","Mbps"),new("mib","MiB/s")];
     public static string Label(string metric) => metric.StartsWith("cpu") ? "CPU" : metric.StartsWith("gpu") ? "GPU" : metric=="network.down" ? "↓" : metric=="network.up" ? "↑" : metric.StartsWith("memory") ? "RAM" : "Sensor";
@@ -139,7 +148,9 @@ public static class ConfigStore
         foreach(var item in config.Items) {
             if(item==null) throw new InvalidDataException("A stat card cannot be null.");
             if(!Catalog.Metrics.Any(m=>m.Id==item.Metric)) throw new InvalidDataException("Unknown stat: "+item.Metric);
-            if(!Catalog.Readings.Any(m=>m.Id==item.Reading) || !Catalog.CpuSources.Any(m=>m.Id==item.CpuSource) || !Catalog.Units.Any(m=>m.Id==item.Unit)) throw new InvalidDataException("Unknown reading mode or units.");
+            if(!Catalog.Readings.Any(m=>m.Id==item.Reading) || !Catalog.Units.Any(m=>m.Id==item.Unit)) throw new InvalidDataException("Unknown reading mode or units.");
+            // Older profiles store "auto" for every metric. An unknown source falls back to automatic selection.
+            if(!Catalog.Sources(item.Metric).Any(m=>m.Id==item.Source)) item.Source="auto";
             if(string.IsNullOrWhiteSpace(item.Id) || item.Id.Length>64 || !ids.Add(item.Id)) { item.Id=Guid.NewGuid().ToString("N"); ids.Add(item.Id); }
             item.Label=(item.Label??"")[..Math.Min(24,(item.Label??"").Length)];
             item.Label=Regex.Replace(item.Label,@"[\r\n\t]"," ");

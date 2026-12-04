@@ -59,10 +59,21 @@ public static class SensorKinds
 
 public static class MetricResolver
 {
+    private static bool Fits(string metric,SensorReading s)=>metric switch {
+        "cpu.temp"=>s.Group=="CPU" && s.Type=="Temperature" && s.Unit=="°C" && s.Kind!="distance",
+        "gpu.temp"=>s.Group=="GPU" && s.Type=="Temperature" && s.Unit=="°C",
+        "cpu.power"=>s.Group=="CPU" && s.Type=="Power" && s.Unit=="W",
+        "gpu.power"=>s.Group=="GPU" && s.Type=="Power" && s.Unit=="W",
+        "gpu.usage"=>s.Group=="GPU" && s.Type=="Load" && s.Unit=="%",
+        "gpu.memory"=>s.Group=="GPU" && s.Type=="SmallData" && s.Unit=="MB",
+        _=>true };
     public static IEnumerable<SensorReading> SensorChoices(StatConfig item,SensorFrame frame)
-        => frame.Sensors.Where(s=>s.Unit.Length>0 && (item.Metric!="cpu.temp" ||
-            (s.Group=="CPU" && s.Type=="Temperature" && s.Unit=="°C" && s.Kind!="distance" &&
-             (item.Device=="auto" || s.DeviceId==item.Device))));
+        => frame.Sensors.Where(s=>s.Unit.Length>0 && Fits(item.Metric,s) && (item.Metric=="sensor" || item.Device=="auto" || s.DeviceId==item.Device));
+    public static string ChoosePrompt(string metric)=>metric switch {
+        "cpu.temp"=>"Choose a CPU temperature sensor","gpu.temp"=>"Choose a GPU temperature sensor","cpu.power"=>"Choose a CPU power sensor",
+        "gpu.power"=>"Choose a GPU power sensor","gpu.usage"=>"Choose a GPU usage sensor","gpu.memory"=>"Choose a GPU memory sensor",_=>"Choose a hardware sensor" };
+    // Tells the user what to do when Taskee cannot read CPU sensors directly.
+    public static string CpuAccessHint(SensorFrame frame)=>!frame.DriverInstalled?"Install PawnIO on the Sensors page":!frame.Elevated?"Enable elevated CPU access on the Sensors page":"";
     public static Measurement Resolve(StatConfig item,SensorFrame frame)
     {
         string metric=item.Metric;
@@ -77,36 +88,57 @@ public static class MetricResolver
             var v=frame.System.GetValueOrDefault(metric);
             return new(v,metric=="memory.used"?"GiB":"%",Catalog.Name(metric),"Windows",v.HasValue?"Live":"Waiting for system counters");
         }
-        if(metric=="sensor" || (metric=="cpu.temp"&&item.CpuSource=="sensor")) {
+        if(Catalog.UsesSpecificSensor(item)) {
             var exact=SensorChoices(item,frame).FirstOrDefault(s=>s.Id==item.Sensor);
-            return FromSensor(exact,metric=="cpu.temp"?"Choose a CPU temperature sensor":"Choose a hardware sensor");
+            return Convert(metric,FromSensor(exact,ChoosePrompt(metric)));
         }
         string group=metric.StartsWith("cpu")?"CPU":"GPU";
         var devices=frame.Devices.Where(d=>d.Group==group).ToList();
         string? device=item.Device=="auto" ? devices.OrderBy(d=>group=="GPU" && d.Name.Contains("Intel",StringComparison.OrdinalIgnoreCase)?1:0).FirstOrDefault()?.Id : item.Device;
         var sensors=frame.Sensors.Where(s=>s.Group==group&&s.DeviceId==device&&s.Value.HasValue).ToList();
+        string hint=CpuAccessHint(frame);
+        string Unavailable(string text)=>group=="CPU"&&hint.Length>0?text+" · "+hint:text;
         if(metric=="cpu.temp") {
-            string mode=item.CpuSource;
+            string mode=item.Source;
             var package=Best(sensors,"cpu.package"); var cores=CoreSet(sensors);
+            if(mode=="approximate") { var zone=Approximate(sensors); return zone==null?new(null,"","","",Unavailable("No ACPI thermal zone is available")):hint.Length>0?zone with {Status="Approximate · "+hint}:zone; }
             if(mode=="auto") {
                 if(package!=null) return FromSensor(package,"");
                 if(cores.Count>0) return new(cores.Max(s=>s.Value),"°C","Highest reported core temperature",cores[0].Source,"Live");
-                return FromSensor(Best(sensors,"cpu.generic"),"CPU temperature needs sensor access");
+                // Automatic mode never uses an ACPI zone: many desktop boards report a fixed placeholder value there.
+                return FromSensor(Best(sensors,"cpu.generic"),Unavailable("CPU temperature needs sensor access"));
             }
-            if(mode=="package") return FromSensor(package,"Package temperature is unavailable");
+            if(mode=="package") return FromSensor(package,Unavailable("Package temperature is unavailable"));
             if(cores.Count>0) return new(mode=="highest"?cores.Max(s=>s.Value):cores.Average(s=>s.Value!.Value),"°C",mode=="highest"?"Highest reported core temperature":"Average of reported core sensors",cores[0].Source,"Live");
-            return FromSensor(Best(sensors,mode=="highest"?"cpu.highest":"cpu.average"),"Core temperatures are unavailable");
+            return FromSensor(Best(sensors,mode=="highest"?"cpu.highest":"cpu.average"),Unavailable("Core temperatures are unavailable"));
         }
-        string kind=metric switch {"cpu.power"=>"cpu.power","gpu.temp"=>"gpu.temp","gpu.power"=>"gpu.power","gpu.usage"=>"gpu.usage","gpu.memory"=>"gpu.memory",_=>"unknown"};
-        var result=FromSensor(Best(sensors,kind),Catalog.Name(metric)+" is unavailable");
-        return kind=="gpu.memory"&&result.Value.HasValue ? result with {Value=result.Value/1024,Unit="GiB"} : result;
+        if(metric=="gpu.temp") {
+            return item.Source switch {
+                "hotspot"=>FromSensor(Best(sensors,"gpu.hotspot"),"GPU hotspot temperature is unavailable"),
+                "memory"=>FromSensor(Best(sensors,"gpu.memorytemp"),"GPU memory temperature is unavailable"),
+                "core"=>FromSensor(Best(sensors,"gpu.temp"),"GPU core temperature is unavailable"),
+                _=>FromSensor(Best(sensors,"gpu.temp")??Best(sensors,"gpu.hotspot"),"GPU temperature is unavailable")
+            };
+        }
+        string kind=metric switch {"cpu.power"=>"cpu.power","gpu.power"=>"gpu.power","gpu.usage"=>"gpu.usage","gpu.memory"=>"gpu.memory",_=>"unknown"};
+        return Convert(metric,FromSensor(Best(sensors,kind),Unavailable(Catalog.Name(metric)+" is unavailable")));
     }
+    private static Measurement Convert(string metric,Measurement result)=>metric=="gpu.memory"&&result.Value.HasValue&&result.Unit=="MB" ? result with {Value=result.Value/1024,Unit="GiB"} : result;
+    // ACPI thermal zones are board-defined and can differ from the CPU package temperature.
+    private static Measurement? Approximate(List<SensorReading> sensors) {
+        var zones=sensors.Where(s=>s.Kind=="cpu.acpi").ToList();
+        return zones.Count==0?null:new(zones.Max(s=>s.Value),"°C","Highest ACPI thermal zone · approximate",zones[0].Source,"Approximate");
+    }
+    // Provider order: Libre Hardware Monitor, then MSI Afterburner, then native Windows readings.
+    private static int Rank(string source)=>source switch {"Libre Hardware Monitor"=>0,"MSI Afterburner"=>1,_=>2};
     private static List<SensorReading> CoreSet(List<SensorReading> sensors) {
         var cores=sensors.Where(s=>s.Kind=="cpu.core").ToList();
-        var primary=cores.Where(s=>s.Source=="Libre Hardware Monitor").ToList();
-        return primary.Count>0?primary:cores;
+        if(cores.Count==0) return cores;
+        int best=cores.Min(s=>Rank(s.Source));
+        string source=cores.Where(s=>Rank(s.Source)==best).Select(s=>s.Source).First();
+        return cores.Where(s=>s.Source==source).ToList();
     }
-    private static SensorReading? Best(List<SensorReading> sensors,string kind)=>sensors.Where(s=>s.Kind==kind).OrderBy(s=>s.Source=="Libre Hardware Monitor"?0:1).FirstOrDefault();
+    private static SensorReading? Best(List<SensorReading> sensors,string kind)=>sensors.Where(s=>s.Kind==kind).OrderBy(s=>Rank(s.Source)).FirstOrDefault();
     private static Measurement FromSensor(SensorReading? s,string unavailable)=>s==null?new(null,"","", "",unavailable):new(s.Value,s.Unit,s.DeviceName+" · "+s.Name,s.Source,s.Value.HasValue?"Live":"Sensor has no current reading");
 }
 
@@ -171,7 +203,7 @@ public sealed class MetricEngine
             if(config.Paused) reading=reading with {Value=null,Status="Monitoring paused"};
             if(stale) reading=reading with {Value=null,Status="Waiting for fresh sensor data"};
             Last[item.Id]=reading;
-            string key=string.Join('|',item.Id,item.Metric,item.Device,item.Sensor,item.CpuSource);
+            string key=string.Join('|',item.Id,item.Metric,item.Device,item.Sensor,item.Source);
             valid.Add(key);
             if(!histories.TryGetValue(key,out var history)) histories[key]=history=new();
             history.Add(time,reading.Value,reading.Unit);
@@ -189,7 +221,7 @@ public sealed class MetricEngine
         }
         var definitions=config.Items.ToDictionary(i=>i.Id);
         panel.LayoutKey=string.Join(';',panel.Columns.Select(c=>string.Join(',',c.Items.Select(i=> {
-            var d=definitions[i.Id];return string.Join('|',d.Id,d.Metric,d.Label,d.Unit,d.Precision,d.Device,d.Sensor,d.CpuSource);
+            var d=definitions[i.Id];return string.Join('|',d.Id,d.Metric,d.Label,d.Unit,d.Precision,d.Device,d.Sensor,d.Source);
         }))))+JsonAppearance(config.Appearance);
         foreach(var key in histories.Keys.Where(k=>!valid.Contains(k)).ToList()) histories.Remove(key);
         return panel;

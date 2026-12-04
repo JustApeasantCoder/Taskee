@@ -39,7 +39,11 @@ The preview uses live readings. Double-clicking the taskbar stats opens options.
 
 ## CPU sensor access
 
-GPU telemetry uses [Libre Hardware Monitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor). CPU telemetry can use a running MSI Afterburner monitor. Direct package and core sensors require the [PawnIO driver](https://pawnio.eu/) and an elevated sensor helper. The Sensors page explains this and offers an elevation button once the driver is installed. Taskee does not install drivers or change security settings. The options app and Explorer component remain unelevated.
+GPU, motherboard, memory, battery and PSU telemetry, and optional disk and fan-controller telemetry, uses [Libre Hardware Monitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor). Windows itself supplies GPU temperature, fan speed, usage and memory (D3DKMT and the GPU performance counters) and the ACPI thermal zones, without a driver or administrator access. Libre Hardware Monitor readings take priority, then MSI Afterburner, then Windows. Disk sensors are off by default because SMART reads can wake a sleeping hard disk. USB and serial fan controllers are off by default because their detection writes probe bytes to every serial port. CPU telemetry can also use a running MSI Afterburner monitor.
+
+Direct CPU package and core sensors, CPU power, Super I/O fans and voltages and RAM temperatures require the [PawnIO driver](https://pawnio.eu/) and an elevated sensor helper. When PawnIO is missing, the Sensors page offers **Install PawnIO…**. This button downloads the official installer from GitHub (`namazso/PawnIO.Setup`), checks its Authenticode signature, shows the signer and starts the installer only after the user confirms it. Windows then shows its own UAC prompt. Taskee never installs a driver without this action. When the driver is present, the same button starts the elevated helper. The options app and Explorer component remain unelevated.
+
+The **ACPI thermal zone · approximate** CPU source reads a board-defined zone. Many desktop boards report a fixed placeholder value there, so automatic CPU temperature never uses it.
 
 On the development PC, real CPU temperature/power are available through the existing Afterburner monitor, GPU temperature/power through Libre Hardware Monitor, and network rates through Windows. The Afterburner CPU temperature is a general provider reading; package and individual core modes need direct access.
 

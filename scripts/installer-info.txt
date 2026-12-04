@@ -11,7 +11,8 @@ Taskee installs for your Windows account without administrator access. The
 .NET runtime is included. Windows startup is controlled in General and is off
 by default. CPU sensors may require an existing MSI Afterburner monitor, or
 separate PawnIO driver installation and an elevated sensor helper. This
-installer does not install drivers or change Windows security settings.
+installer does not install drivers or change Windows security settings. The
+Sensors page can start the official PawnIO installer if you ask it to.
 
 Exit Taskee before uninstalling. Your settings, profile backups and logs in
 %LOCALAPPDATA%\Taskee are preserved. Native runtime session copies beside the

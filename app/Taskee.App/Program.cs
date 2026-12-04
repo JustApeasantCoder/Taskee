@@ -40,7 +40,7 @@ internal static class Program
             var config=await ReadOptions();
             using var collector=new SensorCollector();
             while(config!=null && !owner.HasExited && pipe.IsConnected) {
-                collector.AfterburnerEnabled=config.AfterburnerBridge;
+                collector.AfterburnerEnabled=config.AfterburnerBridge;collector.StorageEnabled=config.StorageSensors;collector.ControllerEnabled=config.ControllerSensors;
                 var frame=collector.Sample();
                 frame.SampleIntervalMs=config.RefreshMs;
                 await writer.WriteLineAsync(JsonSerializer.Serialize(frame,SensorService.WireJson));
