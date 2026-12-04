@@ -50,6 +50,10 @@ Name: "{autodesktop}\Taskee"; Filename: "{app}\Taskee.exe"; Tasks: desktopicon
 [Run]
 Filename: "{app}\Taskee.exe"; Description: "Launch Taskee"; Flags: nowait postinstall skipifsilent
 
+[UninstallRun]
+; Removes the elevated sensor helper task and its Program Files copy. It asks for UAC only when they exist.
+Filename: "{app}\Taskee.exe"; Parameters: "--remove-elevation"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveElevatedHelper"
+
 [Code]
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var

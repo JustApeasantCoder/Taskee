@@ -37,7 +37,8 @@ public sealed class MainWindow : Window
     private StackPanel? editor;
     private TextBlock? inventoryStatus,accessStatus;
     private Button? accessButton;
-    private bool installing;
+    private bool installing,configuringElevation;
+    private CheckBox? automaticAccess;
     private ListView? inventory;
     private string page="Taskbar",deviceSignature="";
     private bool exiting,updating,testing;
@@ -73,7 +74,7 @@ public sealed class MainWindow : Window
         sensors.Frame+=value=>Dispatcher.BeginInvoke(()=>OnFrame(value));
         sensors.Status+=value=>Dispatcher.BeginInvoke(()=>sensorStatus.Text=value);
         sensors.Configure(config);
-        if(!testing) { if(!temporary&&settings.IsNew) {autosave.Changed(Environment.TickCount64);saveTimer.Start();}sensors.Start(); }
+        if(!testing) { if(!temporary&&settings.IsNew) {autosave.Changed(Environment.TickCount64);saveTimer.Start();}StartSensors(); }
         timer.Interval=TimeSpan.FromMilliseconds(500);timer.Tick+=async(s,e)=>await Tick();timer.Start();
     }
 
@@ -113,7 +114,7 @@ public sealed class MainWindow : Window
 
     private void ShowPage(string name)
     {
-        page=name;pageTitle.Text=name;cards=null;editor=null;inventory=null;inventoryStatus=null;accessStatus=null;accessButton=null;readingInfo=null;cardValues.Clear();
+        page=name;pageTitle.Text=name;cards=null;editor=null;inventory=null;inventoryStatus=null;accessStatus=null;accessButton=null;automaticAccess=null;readingInfo=null;cardValues.Clear();
         foreach(var pair in navigation) { pair.Value.Background=B(pair.Key==name?"#243B37":"#141A25");pair.Value.BorderBrush=B(pair.Key==name?"#416B60":"#141A25"); }
         pageHost.Content=name switch { "Appearance"=>AppearancePage(),"Sensors"=>SensorsPage(),"General"=>GeneralPage(),_=>TaskbarPage() };
     }
@@ -197,9 +198,11 @@ public sealed class MainWindow : Window
     {
         var root=new Grid();root.RowDefinitions.Add(new() { Height=GridLength.Auto });root.RowDefinitions.Add(new());var top=new StackPanel();
         inventoryStatus=Text(frame.Status,12,"#98A4B9",new Thickness(0,7,0,10));inventoryStatus.TextWrapping=TextWrapping.Wrap;inventoryStatus.Visibility=frame.Sensors.Count==0?Visibility.Visible:Visibility.Collapsed;top.Children.Add(inventoryStatus);
-        var controls=new WrapPanel();controls.Children.Add(Button("Restart sensor helper",()=>sensors.Start()));
+        var controls=new WrapPanel();controls.Children.Add(Button("Restart sensor helper",()=>sensors.Start(PreferredAccess())));
         accessButton=Button(AccessLabel(),CpuAccess,"Install PawnIO or start the sensor helper with administrator access");accessButton.Margin=new Thickness(8,0,0,0);accessButton.IsEnabled=!installing;controls.Children.Add(accessButton);
         var website=Button("PawnIO information ↗",()=>Process.Start(new ProcessStartInfo(PawnIo.Website) { UseShellExecute=true }));website.Margin=new Thickness(8,0,0,0);controls.Children.Add(website);top.Children.Add(controls);
+        automaticAccess=new CheckBox {Content="Start elevated CPU access automatically at sign-in (one UAC prompt now, none at sign-in)",IsChecked=ElevatedHelper.Registered,IsEnabled=!configuringElevation,Margin=new Thickness(0,10,0,0)};
+        automaticAccess.Click+=async(s,e)=>await SetAutomaticAccess(automaticAccess.IsChecked==true);top.Children.Add(automaticAccess);
         accessStatus=Text("",11,"#8EA59E",new Thickness(0,8,0,0));accessStatus.Visibility=Visibility.Collapsed;top.Children.Add(accessStatus);
         top.Children.Add(Check("Read existing MSI Afterburner sensors",config,nameof(config.AfterburnerBridge)));
         var storage=Check("Read disk sensors (SMART reads can wake a sleeping hard disk)",config,nameof(config.StorageSensors));storage.Margin=new Thickness(0,6,0,0);top.Children.Add(storage);
@@ -212,7 +215,7 @@ public sealed class MainWindow : Window
     private void ShowAccessStatus(string text) {if(accessStatus==null) return;accessStatus.Text=text;accessStatus.Visibility=text.Length>0?Visibility.Visible:Visibility.Collapsed;}
     private async void CpuAccess()
     {
-        if(PawnIo.Installed) {sensors.Start(true);return;}
+        if(PawnIo.Installed) {sensors.Start(ElevatedHelper.Current?HelperAccess.Task:HelperAccess.Prompt);return;}
         if(installing) return;
         if(MessageBox.Show(this,"Taskee reads CPU temperatures and CPU power through the PawnIO driver.\n\nTaskee will download the official PawnIO installer from GitHub (namazso/PawnIO.Setup), check its digital signature and then start it. Windows will ask for administrator permission. The installer adds a kernel driver to this computer.\n\nDownload and start the PawnIO installer?","Install PawnIO",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes) return;
         installing=true;if(accessButton!=null) accessButton.IsEnabled=false;
@@ -220,11 +223,36 @@ public sealed class MainWindow : Window
             string result=await PawnIo.Install(ShowAccessStatus,signer=>MessageBox.Show(this,$"The installer is signed by \"{signer}\".\n\nStart the PawnIO installer?","Install PawnIO",MessageBoxButton.YesNo,MessageBoxImage.Question)==MessageBoxResult.Yes);
             ShowAccessStatus(result);
             if(PawnIo.Installed) {
-                bool elevate=MessageBox.Show(this,"PawnIO is installed.\n\nStart the sensor helper with administrator access now? Windows will ask for permission.","CPU sensor access",MessageBoxButton.YesNo,MessageBoxImage.Question)==MessageBoxResult.Yes;
-                sensors.Start(elevate);
+                bool automatic=MessageBox.Show(this,"PawnIO is installed.\n\nStart the sensor helper with administrator access now and at every sign-in? Windows asks for permission once.","CPU sensor access",MessageBoxButton.YesNo,MessageBoxImage.Question)==MessageBoxResult.Yes;
+                if(automatic) await SetAutomaticAccess(true); else sensors.Start();
             }
         } catch(Exception ex) {Program.Log("PawnIO install: "+ex.Message);ShowAccessStatus("PawnIO installation failed: "+ex.Message);}
         finally {installing=false;if(accessButton!=null) {accessButton.IsEnabled=true;accessButton.Content=AccessLabel();}}
+    }
+    private static HelperAccess PreferredAccess()=>ElevatedHelper.Current?HelperAccess.Task:HelperAccess.Standard;
+    private void StartSensors()
+    {
+        if(ElevatedHelper.Current) {sensors.Start(HelperAccess.Task);return;}
+        sensors.Start();
+        // After an upgrade the protected copy is older than this app: refresh it once, with one UAC prompt.
+        if(ElevatedHelper.Registered) _=RefreshAutomaticAccess();
+    }
+    private async Task RefreshAutomaticAccess()
+    {
+        if(await ElevatedHelper.RunElevated(ElevatedHelper.InstallArgument)&&ElevatedHelper.Current) sensors.Start(HelperAccess.Task);
+        else sensorStatus.Text="Automatic CPU access needs an update after the upgrade: turn it on again on the Sensors page";
+    }
+    private async Task SetAutomaticAccess(bool enable)
+    {
+        if(configuringElevation) return;
+        configuringElevation=true;if(automaticAccess!=null) automaticAccess.IsEnabled=false;
+        ShowAccessStatus(enable?"Waiting for administrator permission to set up automatic CPU access":"Waiting for administrator permission to remove automatic CPU access");
+        try {
+            bool done=await ElevatedHelper.RunElevated(enable?ElevatedHelper.InstallArgument:ElevatedHelper.RemoveArgument);
+            ShowAccessStatus(!done?"Cancelled":enable?"Automatic CPU access is on":"Automatic CPU access is off");
+            sensors.Start(enable&&done&&ElevatedHelper.Current?HelperAccess.Task:HelperAccess.Standard);
+        } catch(Exception ex) {Program.Log("Automatic CPU access: "+ex.Message);ShowAccessStatus("Automatic CPU access failed: "+ex.Message);}
+        finally {configuringElevation=false;if(automaticAccess!=null) {automaticAccess.IsEnabled=true;automaticAccess.IsChecked=ElevatedHelper.Registered;}}
     }
     private UIElement GeneralPage()
     {

@@ -8,6 +8,8 @@ internal static class Program
     [STAThread] public static int Main(string[] args)
     {
         if(args.Contains("--sensor-helper")) return Helper(args).GetAwaiter().GetResult();
+        if(args.Contains(ElevatedHelper.InstallArgument)) return ElevatedHelper.Command(ElevatedHelper.InstallArgument);
+        if(args.Contains(ElevatedHelper.RemoveArgument)) return ElevatedHelper.Command(ElevatedHelper.RemoveArgument);
         if(args.Contains("--exit")) { try {using var stop=EventWaitHandle.OpenExisting(@"Local\Taskee.Exit");stop.Set();}catch(WaitHandleCannotBeOpenedException) {}return 0; }
         bool isolatedTest=args.Contains("--ui-test")&&args.Contains("--no-taskbar");
         using var mutex=new Mutex(true,@"Local\Taskee.Options"+(isolatedTest?".QA."+Environment.ProcessId:""),out bool first);
