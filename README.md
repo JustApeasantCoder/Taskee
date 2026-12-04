@@ -12,7 +12,7 @@ User profiles are preserved during upgrades and uninstall. Exit Taskee before
 upgrading or uninstalling. After moving from portable to installed, toggle
 Windows startup off/on in General if it was previously enabled.
 
-Run `dist/Taskee-0.1.6/Taskee.exe`, or use `Start-Taskee.ps1`. Keep the portable folder together in a writable location. Exit an older running Taskee instance before opening the updated build. The current build supports Windows 11's left-aligned horizontal taskbar, with optional stats on the second and third monitors. Settings save automatically. Closing options keeps the app in the tray by default; **Exit Taskee** restores the original taskbar spacing. `Start-Taskee.ps1 -Stop` closes the running instance.
+Run `dist/Taskee-0.1.7/Taskee.exe`, or use `Start-Taskee.ps1`. Keep the portable folder together in a writable location. Exit an older running Taskee instance before opening the updated build. The current build supports Windows 11's left-aligned horizontal taskbar, with optional stats on the second and third monitors. Settings save automatically. Closing options keeps the app in the tray by default; **Exit Taskee** restores the original taskbar spacing. `Start-Taskee.ps1 -Stop` closes the running instance.
 
 Failed saves retry automatically. If a profile cannot be loaded, or uses a newer settings version, Taskee protects the original files and displays a recovery notice. **Save recovery profile** copies both originals into `%LOCALAPPDATA%/Taskee/recovery` before saving the settings currently shown in options. Loading an older backup never silently replaces a newer profile.
 
